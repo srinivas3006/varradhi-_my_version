@@ -9,18 +9,18 @@ void main() {
   group('full-screen creative fills the phone screen', () {
     const phone = 9 / 19.5; // a modern phone
 
-    test('made at the phone ratio: fills edge to edge', () {
+    test('matching ratio fills; near matches remain whole', () {
       expect(FullScreenAdImage.fills(1080 / 2340, phone), isTrue);
-      expect(FullScreenAdImage.fills(1080 / 2400, phone), isTrue);
+      expect(FullScreenAdImage.fills(1080 / 2400, phone), isFalse);
     });
 
-    test('9:16 portrait poster: fills (only a sliver trimmed)', () {
+    test('9:16 portrait poster remains whole on mismatched screens', () {
       expect(FullScreenAdImage.fills(9 / 16, phone), isFalse,
           reason: '22 % off a 19.5:9 phone: shown whole, nothing cropped');
-      expect(FullScreenAdImage.fills(9 / 16, 9 / 17), isTrue);
+      expect(FullScreenAdImage.fills(9 / 16, 9 / 17), isFalse);
     });
 
-    test('wide banner: shown whole over a blurred copy, never cropped', () {
+    test('wide banner: shown whole over edge extension, never cropped', () {
       expect(FullScreenAdImage.fills(16 / 9, phone), isFalse);
       expect(FullScreenAdImage.fills(1, phone), isFalse);
     });

@@ -24,8 +24,8 @@ class _Api implements HttpClientAdapter {
   final List<RequestOptions> requests = [];
 
   @override
-  Future<ResponseBody> fetch(RequestOptions o, Stream<Uint8List>? _,
-      Future<void>? __) async {
+  Future<ResponseBody> fetch(
+      RequestOptions o, Stream<Uint8List>? _, Future<void>? __) async {
     requests.add(o);
     final (status, body) = handler(o);
     return ResponseBody.fromString(jsonEncode(body), status, headers: {
@@ -59,8 +59,11 @@ Map<String, dynamic> _reel(String id,
       'channel_name': 'Vaaradhi News',
     };
 
-Map<String, dynamic> _page(List<Map<String, dynamic>> items, String? next) =>
-    {'data': items, 'meta': {'next': next}, 'errors': null};
+Map<String, dynamic> _page(List<Map<String, dynamic>> items, String? next) => {
+      'data': items,
+      'meta': {'next': next},
+      'errors': null
+    };
 
 /// Waits until the controller has no page request in flight.
 Future<void> _settle(ReelsController c) async {
@@ -77,13 +80,14 @@ void main() {
     Reel r(Map<String, dynamic> j) => Reel.fromJson(j);
 
     test('video_url wins over YouTube', () {
-      expect(r(_reel('a', yt: 'DFDuzTEaVOc', video: 'https://cdn/a.mp4'))
-          .mediaType, ReelMediaType.native);
+      expect(
+          r(_reel('a', yt: 'DFDuzTEaVOc', video: 'https://cdn/a.mp4'))
+              .mediaType,
+          ReelMediaType.native);
     });
 
     test('a valid YouTube id plays on YouTube', () {
-      expect(r(_reel('a', yt: 'DFDuzTEaVOc')).mediaType,
-          ReelMediaType.youtube);
+      expect(r(_reel('a', yt: 'DFDuzTEaVOc')).mediaType, ReelMediaType.youtube);
     });
 
     test('an id is found in a YouTube URL too', () {
@@ -143,7 +147,12 @@ void main() {
 
     test('a 401 drops the token and retries anonymously', () async {
       final a = _Api((o) => o.headers.containsKey('Authorization')
-          ? (401, {'errors': {'message': 'Token expired'}})
+          ? (
+              401,
+              {
+                'errors': {'message': 'Token expired'}
+              }
+            )
           : (200, _page([_reel('1')], null)));
       final api = _reelsApi(a, token: 'old');
       final page = await api.fetch();
@@ -155,8 +164,14 @@ void main() {
 
     test('a 429 backs off and retries', () async {
       var calls = 0;
-      final a = _Api((_) =>
-          ++calls < 3 ? (429, {'errors': {'message': 'Slow down'}}) : (200, _page([_reel('1')], null)));
+      final a = _Api((_) => ++calls < 3
+          ? (
+              429,
+              {
+                'errors': {'message': 'Slow down'}
+              }
+            )
+          : (200, _page([_reel('1')], null)));
       final waits = <Duration>[];
       final api = _reelsApi(a)..wait = (d) async => waits.add(d);
       final page = await api.fetch();
@@ -165,7 +180,12 @@ void main() {
     });
 
     test('400 is an invalid cursor', () async {
-      final a = _Api((_) => (400, {'errors': {'message': 'Invalid cursor.'}}));
+      final a = _Api((_) => (
+            400,
+            {
+              'errors': {'message': 'Invalid cursor.'}
+            }
+          ));
       expect(
         () => _reelsApi(a).fetch(nextUrl: 'https://api.test/x?cursor=bad'),
         throwsA(isA<ReelsApiException>()
@@ -176,11 +196,13 @@ void main() {
   });
 
   group('the Reels list', () {
-    test('pages append, dedupe by id, and stop at meta.next == null',
-        () async {
+    test('pages append, dedupe by id, and stop at meta.next == null', () async {
       final a = _Api((o) => o.uri.queryParameters['cursor'] == 'p2'
           ? (200, _page([_reel('2'), _reel('3')], null))
-          : (200, _page([_reel('1'), _reel('2')], 'https://api.test/x?cursor=p2')));
+          : (
+              200,
+              _page([_reel('1'), _reel('2')], 'https://api.test/x?cursor=p2')
+            ));
       final c = ReelsController(api: _reelsApi(a));
       // A short first page (≤3) fetches the next one by itself.
       await c.loadFirstPage();
@@ -199,7 +221,11 @@ void main() {
         calls++;
         return o.uri.queryParameters.containsKey('cursor')
             ? (200, _page([_reel('9')], null))
-            : (200, _page(List.generate(10, (i) => _reel('r$i')), 'https://api.test/x?cursor=n'));
+            : (
+                200,
+                _page(List.generate(10, (i) => _reel('r$i')),
+                    'https://api.test/x?cursor=n')
+              );
       });
       final c = ReelsController(api: _reelsApi(a));
       await c.loadFirstPage();
@@ -214,7 +240,12 @@ void main() {
       var firstPages = 0;
       final a = _Api((o) {
         if (o.uri.queryParameters['cursor'] == 'stale') {
-          return (400, {'errors': {'message': 'Invalid cursor.'}});
+          return (
+            400,
+            {
+              'errors': {'message': 'Invalid cursor.'}
+            }
+          );
         }
         // The first page, fetched again after the cursor expired, now has
         // one more reel on it.
@@ -232,8 +263,17 @@ void main() {
 
     test('a failed load-more keeps the reels already shown', () async {
       final a = _Api((o) => o.uri.queryParameters.containsKey('cursor')
-          ? (503, {'errors': {'message': 'Unavailable'}})
-          : (200, _page(List.generate(5, (i) => _reel('r$i')), 'https://api.test/x?cursor=n')));
+          ? (
+              503,
+              {
+                'errors': {'message': 'Unavailable'}
+              }
+            )
+          : (
+              200,
+              _page(List.generate(5, (i) => _reel('r$i')),
+                  'https://api.test/x?cursor=n')
+            ));
       final c = ReelsController(api: _reelsApi(a));
       await c.loadFirstPage();
       await c.loadMore();
@@ -242,8 +282,7 @@ void main() {
       expect(c.loadMoreFailed, isTrue);
     });
 
-    test('a notification\'s video plays first, and is not repeated',
-        () async {
+    test('a notification\'s video plays first, and is not repeated', () async {
       final a = _Api((_) => (200, _page([_reel('1'), _reel('pin')], null)));
       final c = ReelsController(
           api: _reelsApi(a), pinned: Reel.fromJson(_reel('pin')));
@@ -253,7 +292,12 @@ void main() {
     });
 
     test('the pointed-at video stays watchable if the feed fails', () async {
-      final a = _Api((_) => (503, {'errors': {'message': 'Server busy'}}));
+      final a = _Api((_) => (
+            503,
+            {
+              'errors': {'message': 'Server busy'}
+            }
+          ));
       final c = ReelsController(
           api: _reelsApi(a), pinned: Reel.fromJson(_reel('pin')));
       await c.loadFirstPage();
@@ -261,15 +305,16 @@ void main() {
     });
 
     test('notifications open the same full-screen Reels', () {
-      final src = File('lib/services/notification_service.dart')
-          .readAsStringSync();
+      final src =
+          File('lib/services/notification_service.dart').readAsStringSync();
       expect(src, contains('ReelsScreen.route('));
       expect(src, contains('Reel.fromVideo('));
       expect(src, isNot(contains('ShortsViewerScreen(')));
     });
 
     test('mute is kept across swipes', () {
-      final c = ReelsController(api: _reelsApi(_Api((_) => (200, _page([], null)))));
+      final c =
+          ReelsController(api: _reelsApi(_Api((_) => (200, _page([], null)))));
       c.toggleMute();
       c.onPageChanged(1);
       c.onPageChanged(2);
@@ -296,7 +341,11 @@ void main() {
     });
 
     test('it sits under IgnorePointer, inside the crop', () {
-      final crop = src.indexOf('CoverBox(\n          aspectRatio: 9 / 16');
+      final crop = RegExp(r'CoverBox\(\s*aspectRatio:\s*9 / 16')
+              .firstMatch(src)
+              ?.start ??
+          -1;
+      expect(crop, greaterThan(-1));
       final ignore = src.indexOf('IgnorePointer(', crop);
       final web = src.indexOf('WebViewWidget(', crop);
       expect(crop, greaterThan(-1));
@@ -311,7 +360,8 @@ void main() {
   });
 
   group('the Reels screen', () {
-    testWidgets('opens full-screen from Home — no bottom bar — and back returns',
+    testWidgets(
+        'opens full-screen from Home — no bottom bar — and back returns',
         (tester) async {
       ApiClient.instance.dio.httpClientAdapter =
           _Api((_) => (200, {'data': [], 'meta': {}, 'errors': null}));
@@ -352,7 +402,12 @@ void main() {
 
     testWidgets('a failed first page shows a full-screen retry',
         (tester) async {
-      final a = _Api((_) => (503, {'errors': {'message': 'Server busy'}}));
+      final a = _Api((_) => (
+            503,
+            {
+              'errors': {'message': 'Server busy'}
+            }
+          ));
       await tester.pumpWidget(MaterialApp(
           home: ReelsScreen(api: _reelsApi(a), location: const {})));
       await tester.pump();

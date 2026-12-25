@@ -7,6 +7,7 @@ import '../theme/app_theme.dart';
 import '../models/poster_images.dart';
 import '../services/sharing/share_content_builder.dart';
 import '../widgets/sharing/share_sheet.dart';
+import '../widgets/poster_cube_transition.dart';
 
 /// Screen 19: PosterDetailScreen
 /// - APIs: None required after selected poster payload
@@ -93,22 +94,28 @@ class _PosterDetailScreenState extends State<PosterDetailScreen> {
                   itemCount: _images.length,
                   onPageChanged: (idx) => setState(() => _currentIndex = idx),
                   itemBuilder: (context, index) {
-                    return InteractiveViewer(
-                      child: SizedBox.expand(
-                        child: CachedNetworkImage(
-                          imageUrl: _images[index],
-                          // Cover: edge to edge, no black bands. Pinch to
-                          // zoom still works for detail.
-                          fit: BoxFit.cover,
-                          alignment: Alignment.topCenter,
-                          placeholder: (_, __) => const Center(
-                            child: CircularProgressIndicator(
-                                color: AppColors.primary),
-                          ),
-                          errorWidget: (_, __, ___) => const Icon(
-                            Icons.broken_image_rounded,
-                            size: 64,
-                            color: Colors.white24,
+                    return PosterCubeTransition(
+                      controller: _pageController,
+                      index: index,
+                      child: InteractiveViewer(
+                        child: SizedBox.expand(
+                          child: CachedNetworkImage(
+                            imageUrl: _images[index],
+                            fadeInDuration: Duration.zero,
+                            fadeOutDuration: Duration.zero,
+                            // Cover: edge to edge, no black bands. Pinch to
+                            // zoom still works for detail.
+                            fit: BoxFit.cover,
+                            alignment: Alignment.topCenter,
+                            placeholder: (_, __) => const Center(
+                              child: CircularProgressIndicator(
+                                  color: AppColors.primary),
+                            ),
+                            errorWidget: (_, __, ___) => const Icon(
+                              Icons.broken_image_rounded,
+                              size: 64,
+                              color: Colors.white24,
+                            ),
                           ),
                         ),
                       ),

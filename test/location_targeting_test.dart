@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -14,11 +15,15 @@ import 'package:vaaradhi/state/app_state.dart';
 
 class _Adapter implements HttpClientAdapter {
   final requests = <RequestOptions>[];
+  final registered = Completer<void>();
 
   @override
   Future<ResponseBody> fetch(RequestOptions options, Stream<Uint8List>? body,
       Future<void>? cancel) async {
     requests.add(options);
+    if (options.path.endsWith('/guest-device/') && !registered.isCompleted) {
+      registered.complete();
+    }
     return ResponseBody.fromString(
       jsonEncode({'data': [], 'meta': {}, 'errors': null}),
       200,
@@ -42,6 +47,7 @@ void main() {
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    ApiService.instance.stopRegistration();
     previous = ApiClient.instance.dio.httpClientAdapter;
     adapter = _Adapter();
     ApiClient.instance.dio.httpClientAdapter = adapter;
@@ -140,15 +146,15 @@ void main() {
       expect(AppState.cleanPlace(' Velchal '), 'Velchal');
     });
 
-    test('a guest who changes place is registered again with it', () async {
+    test('unverified names alone do not overwrite guest targeting', () async {
       state.fcmToken = 'token';
       state.setLocation('Telangana', 'Vikarabad', subdistrict: 'Mominpet');
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await adapter.registered.future.timeout(const Duration(seconds: 5));
       final body = adapter.requests
           .singleWhere((r) => r.path.contains('/guest-device/'))
           .data as Map;
-      expect(body['district'], 'Vikarabad');
-      expect(body['subdistrict'], 'Mominpet');
+      expect(body.containsKey('district'), false);
+      expect(body.containsKey('subdistrict'), false);
       expect(body.containsKey('city'), isFalse);
     });
 

@@ -1,3 +1,4 @@
+import 'dart:io' show HttpDate;
 import 'package:dio/dio.dart';
 import 'app_exception.dart';
 
@@ -40,10 +41,10 @@ enum UgcErrorKind {
   /// Backend session is gone; the user must log in again.
   sessionExpired,
 
-  /// No connectivity or timeout — safe to retry.
+  /// No connectivity or timeout. Reconcile non-idempotent writes before retry.
   network,
 
-  /// 5xx — safe to retry later.
+  /// 5xx. Reconcile non-idempotent writes before retry.
   server,
 
   /// The request was cancelled by the user.
@@ -65,10 +66,29 @@ enum UgcErrorKind {
 class UgcApiError extends AppException {
   final UgcErrorKind kind;
 
+  int? get retrySeconds {
+    final error = technicalDetails;
+    if (error is! DioException) return null;
+    final response = error.response;
+    final body = response?.data;
+    final errors = body is Map ? body['errors'] : null;
+    final fields = errors is Map ? errors['details'] : null;
+    final raw = response?.headers['retry-after']?.firstOrNull ??
+        (fields is Map ? fields['retry_after']?.toString() : null);
+    if (raw == null) return null;
+    try {
+      final n = int.tryParse(raw) ??
+          (HttpDate.parse(raw).difference(DateTime.now()).inMilliseconds / 1000)
+              .ceil();
+      if (n > 0) return n;
+    } catch (_) {}
+    return null;
+  }
+
   UgcApiError(this.kind, String message, [int? statusCode, dynamic details])
       : super(message, statusCode, details);
 
-  /// Errors that can be fixed by trying the same request again.
+  /// Transport can recover later. Reconcile non-idempotent writes first.
   bool get isRetryable =>
       kind == UgcErrorKind.network || kind == UgcErrorKind.server;
 
@@ -94,18 +114,62 @@ class UgcApiError extends AppException {
         return UgcApiError(UgcErrorKind.cancelled, 'Request cancelled.');
       }
       status = error.response?.statusCode;
-      backendMessage = _extractMessage(error.response?.data);
+      final body = error.response?.data;
+      backendMessage = _extractMessage(body);
+      final errors = body is Map ? body['errors'] : null;
+      final fields = errors is Map ? errors['details'] : null;
+      final code = fields is Map ? fields['error_code'] : null;
+      final text = backendMessage ?? '';
+      if (status == 429 || code == 'OTP_RATE_LIMITED') {
+        return UgcApiError(UgcErrorKind.rateLimited,
+            'Please wait before trying again.', status, error);
+      }
+      switch (code) {
+        case 'OTP_UNAVAILABLE':
+          return UgcApiError(
+              UgcErrorKind.server,
+              'OTP service is temporarily unavailable. Please try again later.',
+              status,
+              error);
+        case 'OTP_VERIFICATION_FAILED':
+          return UgcApiError(
+              UgcErrorKind.invalidOtp,
+              text.isEmpty || text == 'An error occurred.'
+                  ? 'Invalid OTP. Please try again.'
+                  : text,
+              status,
+              error);
+        case 'MOBILE_VERIFICATION_REQUIRED':
+          return UgcApiError(
+              UgcErrorKind.mobileNotVerified, text, status, error);
+        case 'MOBILE_MISMATCH':
+          return UgcApiError(UgcErrorKind.mobileMismatch, text, status, error);
+        case 'MEDIA_LIMIT_EXCEEDED':
+          return UgcApiError(UgcErrorKind.unknown,
+              'Please reduce the number of media files.', status, error);
+        case 'MEDIA_TYPE_INVALID':
+          return UgcApiError(UgcErrorKind.unknown,
+              'Please choose a supported photo or video.', status, error);
+        case 'SUBMISSION_INVALID':
+        case 'MEDIA_VALIDATION_FAILED':
+        case 'UPLOAD_RESTRICTED':
+          if (text.isEmpty || text == 'An error occurred.') {
+            backendMessage = code == 'UPLOAD_RESTRICTED'
+                ? 'Uploading is restricted for this account.'
+                : 'Please check the submission and selected media.';
+          }
+      }
       if (error.error is AppException) appError = error.error as AppException;
       if (appError == null) {
         switch (error.type) {
           case DioExceptionType.connectionTimeout:
           case DioExceptionType.sendTimeout:
           case DioExceptionType.receiveTimeout:
-            return UgcApiError(UgcErrorKind.network,
-                TimeoutException().message, null, error.message);
+            return UgcApiError(UgcErrorKind.network, TimeoutException().message,
+                null, error.message);
           case DioExceptionType.connectionError:
-            return UgcApiError(UgcErrorKind.network,
-                NetworkException().message, null, error.message);
+            return UgcApiError(UgcErrorKind.network, NetworkException().message,
+                null, error.message);
           default:
             break;
         }
@@ -123,7 +187,7 @@ class UgcApiError extends AppException {
       }
     }
 
-    final message = backendMessage ?? error.toString();
+    final message = backendMessage ?? 'Please try again later.';
     return UgcApiError(classify(message, status), message, status, error);
   }
 
@@ -143,8 +207,7 @@ class UgcApiError extends AppException {
     }
     // "Only Indian mobile numbers are supported." (current) and the older
     // "... does not contain a verified Indian phone number.".
-    if (m.contains('verified indian phone') ||
-        m.contains('indian mobile')) {
+    if (m.contains('verified indian phone') || m.contains('indian mobile')) {
       return UgcErrorKind.nonIndianPhone;
     }
     // "Firebase token has no verified phone number." (current) and the
@@ -166,6 +229,8 @@ class UgcApiError extends AppException {
     if (m.contains('uploader is blocked') || m.contains('user is blocked')) {
       return UgcErrorKind.uploaderBlocked;
     }
+    if (status == 429) return UgcErrorKind.rateLimited;
+    if (status == 503) return UgcErrorKind.server;
     if (m.contains('otp')) {
       return UgcErrorKind.invalidOtp;
     }
@@ -173,7 +238,6 @@ class UgcApiError extends AppException {
       return UgcErrorKind.submissionNotFound;
     }
     if (status == 413) return UgcErrorKind.payloadTooLarge;
-    if (status == 429) return UgcErrorKind.rateLimited;
     if (status == 401) return UgcErrorKind.sessionExpired;
     if (status != null && status >= 500) return UgcErrorKind.server;
     return UgcErrorKind.unknown;
@@ -213,7 +277,14 @@ class UgcApiError extends AppException {
   /// carry other things (`errors` = per-file, `detail`, `message`, `code`).
   static List<String> fieldErrors(dynamic details) {
     if (details is! Map) return const [];
-    const skip = {'errors', 'detail', 'message', 'code'};
+    const skip = {
+      'errors',
+      'detail',
+      'message',
+      'code',
+      'error_code',
+      'retry_after'
+    };
     String first(dynamic v) {
       if (v is List) return v.isEmpty ? '' : first(v.first);
       if (v is Map) return v.isEmpty ? '' : first(v.values.first);
@@ -234,9 +305,7 @@ class UgcApiError extends AppException {
   /// `location_lat` → "Location lat".
   static String _fieldLabel(String key) {
     final words = key.replaceAll('_', ' ').trim();
-    return words.isEmpty
-        ? key
-        : words[0].toUpperCase() + words.substring(1);
+    return words.isEmpty ? key : words[0].toUpperCase() + words.substring(1);
   }
 
   /// Per-file reasons from `errors.details.errors`, one line each, e.g.

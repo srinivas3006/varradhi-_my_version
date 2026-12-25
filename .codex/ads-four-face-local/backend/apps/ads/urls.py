@@ -1,0 +1,43 @@
+from django.urls import path
+from .commercial import ClickThroughView, ConversionView
+from .views import (
+    AdAdminDetailView,
+    AdAdminFaceView,
+    AdAdminListCreateView,
+    AdAdminIntelligenceView,
+    AdDecisionView,
+    AdEventView,
+    AdListView,
+    AdvertisementAreaAdminDetailView,
+    AdvertisementAreaAdminListCreateView,
+    AdvertisementAreaListView,
+    AdvertisementBookingAdminDetailView,
+    AdvertisementBookingAdminListView,
+    AdvertisementBookingCreateView,
+    AdvertisementPricingAdminDetailView,
+    AdvertisementPricingAdminListCreateView,
+    AdvertisementPricingOptionsView,
+    AdvertisementPricingView,
+)
+
+urlpatterns = [
+    path('admin/<uuid:ad_id>/faces/<str:face>/', AdAdminFaceView.as_view(), name='ad-admin-face'),
+    path('click-through/', ClickThroughView.as_view(), name='ad-click-through'),
+    path('conversions/', ConversionView.as_view(), name='ad-conversions'),
+    path('',                    AdListView.as_view(),       name='ad-list'),
+    path('decision/',           AdDecisionView.as_view(),   name='ad-decision'),
+    path('event/',              AdEventView.as_view(),       name='ad-event'),
+    path('areas/',              AdvertisementAreaListView.as_view(),       name='ad-area-list'),
+    path('pricing/options/',    AdvertisementPricingOptionsView.as_view(), name='ad-pricing-options'),
+    path('pricing/',            AdvertisementPricingView.as_view(),        name='ad-pricing'),
+    path('bookings/',           AdvertisementBookingCreateView.as_view(),  name='ad-booking-create'),
+    path('admin/',              AdAdminListCreateView.as_view(),       name='ad-admin-list-create'),
+    path('admin/intelligence/',  AdAdminIntelligenceView.as_view(), name='ad-admin-intelligence'),
+    path('admin/<uuid:ad_id>/', AdAdminDetailView.as_view(),       name='ad-admin-detail'),
+    path('admin/areas/',        AdvertisementAreaAdminListCreateView.as_view(), name='ad-admin-area-list-create'),
+    path('admin/areas/<uuid:area_id>/', AdvertisementAreaAdminDetailView.as_view(), name='ad-admin-area-detail'),
+    path('admin/pricing/',      AdvertisementPricingAdminListCreateView.as_view(), name='ad-admin-pricing-list-create'),
+    path('admin/pricing/<uuid:pricing_id>/', AdvertisementPricingAdminDetailView.as_view(), name='ad-admin-pricing-detail'),
+    path('admin/bookings/',     AdvertisementBookingAdminListView.as_view(), name='ad-admin-booking-list'),
+    path('admin/bookings/<uuid:booking_id>/', AdvertisementBookingAdminDetailView.as_view(), name='ad-admin-booking-detail'),
+]

@@ -1,3 +1,6 @@
+import '../../core/ads/ad_presentation_ownership.dart';
+import '../../core/ads/ad_request_context.dart';
+import '../../repositories/ad_repository.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/ads/ad_pacer.dart';
@@ -33,30 +36,63 @@ class CornerThreeDAdOverlay extends StatefulWidget {
 enum AdCorner { bottomRight, topLeft, bottomLeft, topRight }
 
 class _CornerThreeDAdOverlayState extends State<CornerThreeDAdOverlay> {
+  AdBanner? _offer;
+  int? _requestedAppearance;
   ValueNotifier<List<AdBanner>> get _pool => widget.pool ?? HomeAds.current;
 
   @override
   void initState() {
     super.initState();
+    AdPresentationOwnership.instance.addListener(_changed);
     AdPacer.instance.addListener(_changed);
     _pool.addListener(_changed);
   }
 
   @override
   void dispose() {
+    AdPresentationOwnership.instance.removeListener(_changed);
     AdPacer.instance.removeListener(_changed);
     _pool.removeListener(_changed);
     super.dispose();
   }
 
   void _changed() {
+    final pacer = AdPacer.instance;
+    if (!pacer.floatingVisible) _offer = null;
+    if (widget.pool == null &&
+        pacer.floatingVisible &&
+        AdPresentationOwnership.instance.floatingAllowed &&
+        _requestedAppearance != pacer.floatingRotation) {
+      _requestedAppearance = pacer.floatingRotation;
+      _loadOffer(pacer.floatingRotation);
+    }
     if (mounted) setState(() {});
+  }
+
+  Future<void> _loadOffer(int appearance) async {
+    final context = AdRequestContext.key;
+    final response = await AdRepository.instance.decision(
+        placementZone: 'feed', slot: 'global_corner', adType: 'three_d');
+    if (!mounted ||
+        context != AdRequestContext.key ||
+        !AdPacer.instance.floatingVisible ||
+        appearance != AdPacer.instance.floatingRotation) {
+      return;
+    }
+    final ad =
+        response.data?.where((e) => e.isThreeD && e.isFresh()).firstOrNull;
+    setState(() => _offer = ad);
   }
 
   @override
   Widget build(BuildContext context) {
+    if (!AdPresentationOwnership.instance.floatingAllowed) {
+      return const SizedBox.shrink();
+    }
     final pacer = AdPacer.instance;
-    final ads = HomeAds.corner3d(_pool.value);
+    final ads = widget.pool == null
+        ? [if (_offer != null && _offer!.isFresh()) _offer!]
+        : HomeAds.corner3d(_pool.value);
     final rotation = pacer.floatingRotation;
     final ad = pacer.floatingVisible && ads.isNotEmpty
         ? ads[rotation % ads.length]

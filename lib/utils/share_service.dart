@@ -7,12 +7,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
-import 'package:flutter_cache_manager/flutter_cache_manager.dart';
+import '../widgets/smart_fit_image.dart';
 import 'package:dio/dio.dart';
 import 'package:gal/gal.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:screenshot/screenshot.dart';
 import '../models/news_article.dart';
+import '../repositories/news_article_repository.dart';
 import '../services/analytics_queue.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../theme/article_typography.dart';
@@ -21,6 +22,7 @@ import '../widgets/sharing/news_share_card.dart';
 import '../widgets/watermark/watermark_banner.dart';
 import '../core/utils/url_normalizer.dart';
 import '../services/sharing/share_content_builder.dart';
+import '../services/sharing/share_text_builder.dart';
 
 class ShareService {
   static final ScreenshotController _screenshotController =
@@ -56,43 +58,67 @@ class ShareService {
     return '$webBaseUrl/$route/${Uri.encodeComponent(identifier)}/';
   }
 
-  /// Share text: the headline and one link — the story on vaaradhinews.com.
+  /// Headline, up to 150 characters of news and the public story link.
   ///
   /// That single link does both jobs: with the app installed, Android App
   /// Links open the story straight in the app; without it, the site's share
   /// page sends the reader to the Play Store. A second, Play Store link only
   /// cluttered the message.
-  static String buildShareText(NewsArticle article) {
+  static String buildShareText(NewsArticle article,
+      {NewsArticle? fallback, NewsArticle? detail}) {
     final webUrl = buildWebArticleUrl(article);
+    bool matches(NewsArticle other) =>
+        article.id.isNotEmpty &&
+        other.id == article.id &&
+        other.isUgc == article.isUgc;
+    final excerpt = ShareTextBuilder.newsExcerpt([
+      if (detail != null && matches(detail)) detail.body,
+      article.body,
+      if (fallback != null && matches(fallback)) fallback.body,
+      article.summary,
+      if (fallback != null && matches(fallback)) fallback.summary,
+    ]);
+    final caption = excerpt.isEmpty ? '' : '$excerpt\n\n';
     return '📰 ${article.title.trim()}\n\n'
-        '🔗 వారధిలో చదవండి:\n'
+        '$caption'
+        '🔗 పూర్తి వార్త కోసం వారధిలో చదవండి:\n'
         '$webUrl';
   }
 
-  /// Pre-fetches the image bytes into memory so `Image.memory` paints synchronously
-  /// during off-screen screenshot capture.
-  static Future<Uint8List?> _fetchImageBytes(String url) async {
-    // The photo is usually already on screen, so it is in the image cache:
-    // read it from there instead of downloading it again.
-    try {
-      final cached = await DefaultCacheManager().getFileFromCache(url);
-      if (cached != null) {
-        final bytes = await cached.file.readAsBytes();
-        if (bytes.isNotEmpty) return bytes;
+  /// A listener owns its ImageInfo until the export finishes. Reuse the
+  /// reader's live or pending decode, including when the phone is offline.
+  static Future<ImageInfo?> _resolvePhoto(String url, int width) async {
+    const config = ImageConfiguration.empty;
+    final reader = SmartFitImage.providerFor(url);
+    final status = await reader.obtainCacheStatus(configuration: config);
+    final provider = status?.tracked == true
+        ? reader
+        : SmartFitImage.providerFor(url, maxDecodeWidth: width);
+    return _resolveFrame(provider);
+  }
+
+  static Future<ImageInfo?> _resolveFrame(ImageProvider provider) async {
+    final stream = provider.resolve(ImageConfiguration.empty);
+    final ready = Completer<ImageInfo?>();
+    final listener = ImageStreamListener((info, _) {
+      if (ready.isCompleted) {
+        info.dispose();
+      } else {
+        ready.complete(info);
       }
-    } catch (_) {}
+    }, onError: (Object error, StackTrace? stack) {
+      if (!ready.isCompleted) ready.complete(null);
+    });
+    final timeout = Timer(SmartFitImage.stallTimeout, () {
+      if (!ready.isCompleted) ready.complete(null);
+    });
     try {
-      final client = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 8);
-      final request = await client.getUrl(Uri.parse(url));
-      final response = await request.close();
-      if (response.statusCode == 200) {
-        return await consolidateHttpClientResponseBytes(response);
-      }
-    } catch (e) {
-      debugPrint('[ShareService] Failed to pre-fetch image bytes: $e');
+      stream.addListener(listener);
+      return await ready.future;
+    } finally {
+      timeout.cancel();
+      stream.removeListener(listener);
     }
-    return null;
   }
 
   /// Every still the poster could be built from, best first.
@@ -127,7 +153,7 @@ class ShareService {
   /// [fallback] supplies extra image candidates — the detail screen passes
   /// the feed article it opened from, whose image Spotlight already shows.
   static Future<void> shareArticle(NewsArticle article,
-      {NewsArticle? fallback, VoidCallback? onReady}) async {
+      {NewsArticle? fallback}) async {
     if (_isSharing) {
       debugPrint(
           'ShareService: share already in progress, ignoring duplicate tap');
@@ -137,11 +163,14 @@ class ShareService {
 
     try {
       final file = await generateArticleImage(article, fallback: fallback);
-      final shareText = buildShareText(article);
-      // Image ready: the caller can drop its "preparing" message as the
-      // share sheet opens.
-      onReady?.call();
-
+      // Spotlight preloads the full article separately from its feed card.
+      // Use the detail for text only, keeping the card and share URL intact.
+      final detail =
+          fallback == null && !article.isUgc && article.slug.isNotEmpty
+              ? NewsArticleRepository.instance.peekDetail(article.slug)
+              : null;
+      final shareText =
+          buildShareText(article, fallback: fallback, detail: detail);
       final ShareResult result;
       if (file != null) {
         result = await Share.shareXFiles(
@@ -159,37 +188,9 @@ class ShareService {
     }
   }
 
-  /// Shares the branded image card — always, so every share of a story
-  /// looks the same. (Sending only the link when the card was not ready yet
-  /// made shares arrive in two different forms: the card, or WhatsApp's
-  /// own link preview.)
-  ///
-  /// The card is normally made ahead (see [prepareShare]), so the share
-  /// sheet opens at once. If it is still being made, [onSlow] runs after
-  /// [slowAfter] (e.g. a brief "preparing" note) and [onReady] when the
-  /// sheet opens.
-  static Future<void> shareNow(
-    NewsArticle article, {
-    NewsArticle? fallback,
-    VoidCallback? onSlow,
-    VoidCallback? onReady,
-  }) async {
-    if (isShareReady(article)) {
-      return shareArticle(article, fallback: fallback, onReady: onReady);
-    }
-    final slow = onSlow == null ? null : Timer(slowAfter, onSlow);
-    try {
-      await shareArticle(article, fallback: fallback, onReady: () {
-        slow?.cancel();
-        onReady?.call();
-      });
-    } finally {
-      slow?.cancel();
-    }
-  }
-
-  /// How long a share may take before a "preparing" note is shown.
-  static const slowAfter = Duration(milliseconds: 400);
+  /// Use the same cached or in-flight JPEG for a tap and for preparation.
+  static Future<void> shareNow(NewsArticle article, {NewsArticle? fallback}) =>
+      shareArticle(article, fallback: fallback);
 
   /// Analytics `share`, unless the reader closed the sheet without sharing.
   /// The channel is the app chosen when Android reports it.
@@ -227,9 +228,12 @@ class ShareService {
   static Future<File?> generateArticleImage(NewsArticle article,
       {NewsArticle? fallback, bool forDownload = false}) async {
     // Sharing the same story again reuses the card already made.
-    final cacheKey = _cardCacheKey(article, forDownload);
+    final cacheKey = _cardCacheKey(article, forDownload, fallback);
     final ready = _madeCards[cacheKey];
-    if (ready != null && await ready.exists()) return ready;
+    if (ready != null) {
+      if (await ready.exists()) return ready;
+      _madeCards.remove(cacheKey);
+    }
     // Already being made (e.g. prepared in the background): wait for it.
     final making = _makingCards[cacheKey];
     if (making != null) return making;
@@ -249,11 +253,35 @@ class ShareService {
   static bool isShareReady(NewsArticle article) =>
       _madeCards.containsKey(_cardCacheKey(article, false));
 
-  /// Makes the share image in the background while the reader is on the
-  /// story, so tapping Share opens the share sheet immediately.
-  static Future<void> prepareShare(NewsArticle article) async {
-    if (!canDraw || isShareReady(article)) return;
-    await generateArticleImage(article);
+  /// Prepare the visible story. Recheck the file in case Android cleared it.
+  static Future<void> prepareShare(NewsArticle article,
+      {NewsArticle? fallback}) async {
+    if (!canDraw) return;
+    await generateArticleImage(article, fallback: fallback);
+  }
+
+  /// A single idle lookahead may use the reader's decoded photo. Never
+  /// launch competing encodes or initiate a download for an offscreen card.
+  static Future<void> prepareNextShare(NewsArticle article) async {
+    if (!canDraw ||
+        _isSharing ||
+        _makingCards.isNotEmpty ||
+        isShareReady(article)) {
+      return;
+    }
+    final urls = _imageCandidates(article);
+    if (urls.isEmpty) return;
+    final status = await SmartFitImage.providerFor(urls.first)
+        .obtainCacheStatus(configuration: ImageConfiguration.empty);
+    if (status == null ||
+        status.pending ||
+        !status.tracked ||
+        !canDraw ||
+        _isSharing ||
+        _makingCards.isNotEmpty) {
+      return;
+    }
+    await prepareShare(article);
   }
 
   /// Whether the app has a screen to draw with. In the background Flutter
@@ -271,34 +299,43 @@ class ShareService {
 
   static Future<File?> _makeArticleImage(NewsArticle article, String cacheKey,
       NewsArticle? fallback, bool forDownload) async {
+    ImageInfo? frame;
     try {
       final candidates = <String>{
         ..._imageCandidates(article),
         if (fallback != null) ..._imageCandidates(fallback),
       };
 
-      // 1. First candidate that downloads AND decodes wins (checked at card
-      // width, memory-safe on low-end phones). None → branded placeholder.
-      Uint8List? photo;
-      double? photoAspect;
-      for (final url in candidates) {
-        final bytes = await _fetchImageBytes(url);
-        if (bytes == null || bytes.isEmpty) continue;
-        try {
-          final codec = await ui.instantiateImageCodec(bytes,
-              targetWidth: NewsShareCard.width.toInt());
-          final frame = (await codec.getNextFrame()).image;
-          // Its shape, so the card shows the whole photo.
-          if (frame.height > 0) photoAspect = frame.width / frame.height;
-          frame.dispose();
-          photo = bytes;
-          break;
-        } catch (e) {
-          debugPrint('[ShareService] Could not decode $url: $e');
+      final width =
+          forDownload ? NewsShareCard.portraitWidth : NewsShareCard.width;
+      // The reader may already be showing a fallback while the first URL
+      // is stalled. Reuse the decoded still before waiting on another fetch.
+      String? decoded;
+      if (candidates.length > 1 && !forDownload) {
+        for (final url in candidates) {
+          final status = await SmartFitImage.providerFor(url)
+              .obtainCacheStatus(configuration: ImageConfiguration.empty);
+          if (status != null && status.tracked && !status.pending) {
+            decoded = url;
+            break;
+          }
         }
       }
+      for (final url in [
+        if (decoded != null) decoded,
+        ...candidates.where((url) => url != decoded)
+      ]) {
+        if (!canDraw) return null;
+        try {
+          frame = await _resolvePhoto(url, width.toInt());
+          if (frame != null) break;
+        } catch (e) {
+          debugPrint('[ShareService] Could not load story image: $e');
+        }
+      }
+      final photo = frame?.image;
 
-      // 2. One design for both: photo + watermark, black logo strip,
+      // One design for both: photo + watermark, black logo strip,
       // category | date, headline. Download also carries the start of the
       // story under the headline.
       final source = (fallback?.summary.trim().isNotEmpty ?? false) &&
@@ -311,24 +348,29 @@ class ShareService {
         headline: article.title.trim(),
         meta: shareMeta(article),
         photo: photo,
-        photoAspect: photoAspect,
+        photoAspect: photo == null ? null : photo.width / photo.height,
         summary: forDownload ? shareSummary(source) : '',
         portrait: forDownload,
       );
       final card =
           await _captureNewsCard(cardWidget, width: cardWidget.cardWidth);
-      if (card == null) return _buildWatermarkOnlyFile(article);
+      if (card == null) {
+        return photo == null ? await _buildWatermarkOnlyFile(article) : null;
+      }
 
       final dir = await getTemporaryDirectory();
       final safeId = article.id.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
-      final file =
-          File('${dir.path}/vaaradhi_$safeId${forDownload ? '_dl' : ''}.jpg');
+      final file = File(
+          '${dir.path}/vaaradhi_$safeId-${cacheKey.hashCode}${forDownload ? '_dl' : ''}.jpg');
       await file.writeAsBytes(card);
-      _madeCards[cacheKey] = file;
+      // A failed background fetch must not pin a placeholder for later taps.
+      if (photo != null || candidates.isEmpty) _madeCards[cacheKey] = file;
       return file;
     } catch (e) {
       debugPrint('[ShareService] Error generating article image: $e');
       return null;
+    } finally {
+      frame?.dispose();
     }
   }
 
@@ -336,24 +378,60 @@ class ShareService {
   /// on them (an edited headline or summary makes a new card).
   static final Map<String, File> _madeCards = {};
 
-  static String _cardCacheKey(NewsArticle a, bool forDownload) => [
+  static String _cardCacheKey(NewsArticle a, bool forDownload,
+          [NewsArticle? fallback]) =>
+      [
         a.id.isNotEmpty ? a.id : a.slug,
         forDownload ? 'dl' : 'sh',
         a.title.hashCode,
-        a.summary.hashCode,
-        a.category,
-        a.imageUrl,
+        if (forDownload) shareSummary(a).hashCode,
+        if (forDownload && fallback != null && a.summary.trim().isEmpty)
+          shareSummary(fallback).hashCode,
+        shareMeta(a),
+        ...{
+          ..._imageCandidates(a),
+          if (fallback != null) ..._imageCandidates(fallback)
+        },
       ].join('|');
 
   @visibleForTesting
   static void clearMadeCards() => _madeCards.clear();
 
-  /// Top-level-style worker for [compute]: PNG bytes → JPEG bytes.
-  static Uint8List _pngToJpg(Uint8List png) {
-    final decoded = img.decodePng(png);
-    if (decoded == null) return Uint8List(0);
-    return Uint8List.fromList(
-        img.encodeJpg(decoded, quality: 88, chroma: img.JpegChroma.yuv420));
+  /// The rendered card is already decoded. Encode its pixels once on a
+  /// worker isolate instead of compressing and then decoding a PNG first.
+  static Uint8List _encodeCard((int, int, ByteData) frame) {
+    final (width, height, data) = frame;
+    final pixels = img.Image.fromBytes(
+        width: width,
+        height: height,
+        bytes: data.buffer,
+        bytesOffset: data.offsetInBytes,
+        order: img.ChannelOrder.rgba);
+    return img.encodeJpg(pixels, quality: 88, chroma: img.JpegChroma.yuv420);
+  }
+
+  static const _jpegChannel = MethodChannel('com.varadhi/share_jpeg');
+
+  @visibleForTesting
+  static Future<Uint8List> compressCard(int w, int h, ByteData data) async {
+    if (defaultTargetPlatform == TargetPlatform.android &&
+        w == NewsShareCard.width &&
+        h <= 2048) {
+      try {
+        final jpeg = await _jpegChannel.invokeMethod<Uint8List>('encode', {
+          'width': w,
+          'height': h,
+          'rgba':
+              data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+        });
+        if (jpeg != null && jpeg.isNotEmpty) return jpeg;
+      } on MissingPluginException {
+        // A host without the Android encoder can still export the card.
+      } on PlatformException catch (e) {
+        debugPrint('Native share encoder unavailable: ${e.code}');
+      }
+    }
+    return compute(_encodeCard, (w, h, data));
   }
 
   /// The story text for the card: the summary, else the start of the body
@@ -394,34 +472,54 @@ class ShareService {
     return [a.category.trim(), date].where((s) => s.isNotEmpty).join('  |  ');
   }
 
-  /// Renders [card] off-screen (pixel ratio 1 → exactly 1080px wide) and
+  // GoogleFonts.pendingFonts waits for *all* pending app fonts. Once the
+  // bundled Telugu faces are ready, other screens must not block sharing.
+  static Future<void>? _fontLoad;
+  static Future<void> _loadCardFonts() async {
+    try {
+      await GoogleFonts.pendingFonts([
+        ArticleTypography.heading(fontSize: 54, color: Colors.black),
+        ArticleTypography.body(fontSize: 36, color: Colors.black),
+        ArticleTypography.body(fontSize: 40, color: Colors.black),
+      ]).timeout(const Duration(seconds: 8));
+    } catch (_) {
+      _fontLoad = null;
+    }
+  }
+
+  /// Renders [card] off-screen at its target width and
   /// returns it as JPEG bytes, or null if it could not be drawn.
   static Future<Uint8List?> _captureNewsCard(Widget card,
       {required double width}) async {
     try {
       // The Telugu fonts must be loaded before the frame is drawn, or the
       // capture would use a fallback font.
-      await GoogleFonts.pendingFonts([
-        ArticleTypography.heading(fontSize: 54, color: Colors.black),
-        ArticleTypography.body(fontSize: 36, color: Colors.black),
-        ArticleTypography.body(fontSize: 40, color: Colors.black),
-        watermarkStyle,
-      ]).timeout(const Duration(seconds: 8), onTimeout: () => const []);
-      // The reader may have left during the downloads and the font wait.
+      final fonts = _fontLoad ??= _loadCardFonts();
+      // Resolve the only asynchronous asset before drawing. The story
+      // photo is already a RawImage, so no fixed capture delay is needed.
+      final logo =
+          await _resolveFrame(const AssetImage(NewsShareCard.logoAsset));
+      logo?.dispose();
+      await fonts;
       if (!canDraw) return null;
-      final png = await _screenshotController.captureFromLongWidget(
+      final rendered = await _screenshotController.longWidgetToUiImage(
         MediaQuery(
           data: const MediaQueryData(),
           child: Directionality(textDirection: TextDirection.ltr, child: card),
         ),
         pixelRatio: 1,
-        delay: const Duration(milliseconds: 150),
+        delay: Duration.zero,
         constraints: BoxConstraints(minWidth: width, maxWidth: width),
       );
-      // PNG → JPEG is the slowest step for a 1600 px card: done on a
-      // background isolate so the screen never freezes while it runs.
-      final jpg = await compute(_pngToJpg, png);
-      return jpg.isEmpty ? null : jpg;
+      final w = rendered.width, h = rendered.height;
+      final ByteData? data;
+      try {
+        data = await rendered.toByteData(format: ui.ImageByteFormat.rawRgba);
+      } finally {
+        rendered.dispose();
+      }
+      if (data == null) return null;
+      return await compressCard(w, h, data);
     } catch (e) {
       debugPrint('[ShareService] news card capture failed: $e');
       return null;

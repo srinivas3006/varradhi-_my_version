@@ -8,10 +8,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:vaaradhi/core/ads/ad_insertion.dart';
 import 'package:vaaradhi/core/ads/ad_placement.dart';
 import 'package:vaaradhi/core/ads/zone_ads.dart';
+import 'package:vaaradhi/core/network/dio_client.dart';
 import 'package:vaaradhi/models/ad_banner.dart';
 import 'package:vaaradhi/models/video_item.dart';
 import 'package:vaaradhi/repositories/ad_repository.dart';
 import 'package:vaaradhi/screens/shorts_viewer_screen.dart';
+import 'package:vaaradhi/state/app_state.dart';
 
 AdBanner ad(String id, String zone, {String type = 'banner', int freq = 1}) =>
     AdBanner.fromJson({
@@ -46,6 +48,7 @@ class _AdsAdapter implements HttpClientAdapter {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() => AppState.instance.deviceId = 'zone-test-install');
 
   group('zone names', () {
     test('the five new zones are sent exactly as named', () {
@@ -93,6 +96,13 @@ void main() {
         ..data = [
           {
             'id': 'u1',
+            'tracking': {
+              'tracking_version': 2,
+              'exposure_id': 'ugc-zone-offer',
+              'exposure_expires_at': DateTime.now()
+                  .add(const Duration(minutes: 4))
+                  .toIso8601String(),
+            },
             'ad_type': 'native',
             'placement_zone': 'ugc_feed',
             'image_url': 'https://cdn.example.com/u1.jpg',
@@ -133,8 +143,7 @@ void main() {
       expect(positions.first, greaterThanOrEqualTo(5));
       for (var i = 1; i < positions.length; i++) {
         expect(positions[i] - positions[i - 1], greaterThanOrEqualTo(6));
-        expect(slots[positions[i]]!.id,
-            isNot(slots[positions[i - 1]]!.id));
+        expect(slots[positions[i]]!.id, isNot(slots[positions[i - 1]]!.id));
       }
       expect(slots.length, lessThanOrEqualTo(4));
     });
@@ -170,8 +179,8 @@ void main() {
       expect(strip.substring(0, 600),
           contains('else if (_breakingStripAds.isNotEmpty)'));
       final homeAds = File('lib/core/ads/home_ads.dart').readAsStringSync();
-      expect(homeAds,
-          contains('ads.where((ad) => ad.isBreakingStrip).toList()'));
+      expect(
+          homeAds, contains('ads.where((ad) => ad.isBreakingStrip).toList()'));
     });
 
     test('a feed-zone ad never lands in a new zone', () {
@@ -185,8 +194,12 @@ void main() {
     });
   });
 
-  testWidgets('video_feed: an ad page after 8 Shorts, Skip moves on',
+  testWidgets('inactive Shorts never reserves an initial ad or blank page',
       (t) async {
+    final adapter = _AdsAdapter(), dio = ApiClient.instance.dio;
+    final previous = dio.httpClientAdapter;
+    dio.httpClientAdapter = adapter;
+    addTearDown(() => dio.httpClientAdapter = previous);
     ZoneAds.loader = (_) async => [ad('v', 'video_feed')];
     addTearDown(() => ZoneAds.loader = (_) async => const []);
     final shorts = List.generate(
@@ -204,17 +217,21 @@ void main() {
     await t.pump();
     final pager = t.widget<PageView>(find.byType(PageView));
     final delegate = pager.childrenDelegate as SliverChildBuilderDelegate;
-    expect(delegate.childCount, 13, reason: '12 Shorts + 1 ad page');
+    expect(delegate.childCount, 12,
+        reason: 'offers are requested near an active slot');
+    expect(adapter.requests, isEmpty);
+    await t.pumpWidget(const SizedBox());
+    await t.pump();
   });
 
   test('screens use the new zones, article_end after the story', () {
     String read(String p) => File(p).readAsStringSync();
     expect(read('lib/screens/category_screen.dart'),
-        contains('AdPlacement.category'));
+        contains('AdHostCapabilities.category'));
     expect(read('lib/screens/category_screen.dart'),
         isNot(contains("'category_feed'")));
     expect(read('lib/screens/ugc_feed_screen.dart'),
-        contains('AdPlacement.ugcFeed'));
+        contains('AdHostCapabilities.ugc'));
     expect(read('lib/screens/shorts_viewer_screen.dart'),
         contains('AdPlacement.videoFeed'));
     expect(read('lib/features/reels/reels_screen.dart'),

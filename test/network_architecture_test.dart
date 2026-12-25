@@ -288,6 +288,12 @@ void main() {
     late ApiClient client;
 
     setUp(() {
+      AppState.instance.isLoggedIn = true;
+      addTearDown(() {
+        AppState.instance.isLoggedIn = false;
+        AppState.instance.authToken = null;
+        AppState.instance.refreshToken = null;
+      });
       client = ApiClient();
     });
 
@@ -335,6 +341,42 @@ void main() {
       final response = await client.get('/protected-resource');
       expect(response.data['data'], 'success_after_refresh');
       expect(AppState.instance.authToken, 'newly_minted_access_token');
+    });
+
+    test('clears auth on a structured expired refresh response', () async {
+      AppState.instance.authToken = 'expired_token';
+      AppState.instance.refreshToken = 'invalid_refresh_token';
+      client.dio.httpClientAdapter = TestMockAdapter((options) async {
+        if (options.path.contains('/auth/token/refresh/')) {
+          return TestMockAdapter.jsonResponse({
+            'errors': {'code': 'token_not_valid'}
+          }, 400);
+        }
+        return TestMockAdapter.jsonResponse({
+          'errors': {'code': 401}
+        }, 401);
+      });
+      await expectLater(client.get('/protected-expired-session'),
+          throwsA(isA<UnauthorizedException>()));
+      expect(AppState.instance.isLoggedIn, isFalse);
+      expect(AppState.instance.authToken, isNull);
+    });
+
+    test('a temporary refresh error preserves the signed-in account', () async {
+      AppState.instance.authToken = 'expired_token';
+      AppState.instance.refreshToken = 'retry_later';
+      client.dio.httpClientAdapter = TestMockAdapter((options) async {
+        if (options.path.contains('/auth/token/refresh/')) {
+          return TestMockAdapter.jsonResponse({
+            'errors': {'message': 'Service unavailable'}
+          }, 503);
+        }
+        return TestMockAdapter.jsonResponse({'errors': {'code': 401}}, 401);
+      });
+      await expectLater(client.get('/protected-temporary-failure'),
+          throwsA(isA<UnauthorizedException>()));
+      expect(AppState.instance.isLoggedIn, isTrue);
+      expect(AppState.instance.refreshToken, 'retry_later');
     });
 
     test('clears auth on failed refresh without navigation loop', () async {

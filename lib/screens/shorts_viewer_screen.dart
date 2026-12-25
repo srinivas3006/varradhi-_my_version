@@ -2,7 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../core/ads/ad_insertion.dart';
 import '../core/ads/ad_placement.dart';
-import '../core/ads/zone_ads.dart';
+import '../core/ads/ad_opportunity.dart';
+import '../core/ads/ad_host_capabilities.dart';
 import '../core/media/media_source.dart';
 import '../core/media/video_playback_controller.dart';
 import '../core/media/video_player_widget.dart';
@@ -57,37 +58,47 @@ class _ShortsViewerScreenState extends State<ShortsViewerScreen> {
   final Map<int, VideoPlaybackController> _controllers = {};
   late int _current = widget.initialIndex;
 
-  /// `video_feed` ads in use, and the pages: each a [VideoItem] or an
-  /// [AdBanner] (at least 8 videos apart).
   List<AdBanner> _ads = const [];
-  late List<Object> _pages = _buildPages(_ads);
+  late VideoFeedLayout _layout = _buildPages(_ads);
+  List<Object> get _pages => _layout.pages;
 
-  List<Object> _buildPages(List<AdBanner> ads) {
-    if (ads.isEmpty) return List<Object>.of(widget.shorts);
-    return [
-      for (final item in insertAdsIntoFeed<VideoItem>(
-        contentItems: widget.shorts,
-        eligibleAds: ads,
-        placementZone: AdPlacement.videoFeed,
-        policy: AdFrequencyPolicy.videoFeed,
-        contentKey: (v) => v.id,
-      ))
-        item.isAd ? item.ad! : item.content as VideoItem,
-    ];
+  VideoFeedLayout _buildPages(List<AdBanner> ads) {
+    return VideoFeedLayout(insertAdsIntoFeed<VideoItem>(
+      contentItems: widget.shorts,
+      eligibleAds: ads,
+      placementZone: AdPlacement.videoFeed,
+      policy: AdFrequencyPolicy.none,
+      contentKey: (v) => v.id,
+    ));
   }
 
-  /// Ads arrive after the first Shorts are on screen. They are used only if
-  /// the reader has not reached the first ad position yet, so the page on
-  /// screen never shifts under them.
+  /// Backend-approved offers are bound to their organic boundaries.
+  late final AdOpportunity _opportunities = AdOpportunity(
+      AdHostCapabilities.shorts,
+      active: () =>
+          mounted &&
+          widget.isActive &&
+          (WidgetsBinding.instance.lifecycleState == null ||
+              WidgetsBinding.instance.lifecycleState ==
+                  AppLifecycleState.resumed));
+  String? _adFirstId;
   Future<void> _loadAds() async {
-    final ads = await ZoneAds.load(AdPlacement.videoFeed);
-    if (!mounted || ads.isEmpty) return;
-    final pages = _buildPages(ads);
-    final firstAd = pages.indexWhere((p) => p is AdBanner);
-    if (firstAd < 0 || _current >= firstAd) return;
+    if (!mounted || !widget.isActive || widget.shorts.isEmpty) return;
+    final first = widget.shorts.first.id;
+    if (_adFirstId != first) {
+      _adFirstId = first;
+      _opportunities.reset();
+    }
+    final seen = _pages.take(_current + 1).whereType<VideoItem>().length;
+    await _opportunities.probe(seen, widget.shorts.length);
+    _offersChanged();
+  }
+
+  void _offersChanged() {
+    if (!mounted) return;
     setState(() {
-      _ads = ads;
-      _pages = pages;
+      _ads = _opportunities.offers.values.toList();
+      _layout = _buildPages(_ads);
     });
   }
 
@@ -101,6 +112,7 @@ class _ShortsViewerScreenState extends State<ShortsViewerScreen> {
   @override
   void initState() {
     super.initState();
+    _opportunities.addListener(_offersChanged);
     if (widget.isActive) _syncControllers();
     _loadAds();
   }
@@ -111,7 +123,7 @@ class _ShortsViewerScreenState extends State<ShortsViewerScreen> {
     // More Shorts: the pages before them keep their places.
     if (widget.shorts.length != oldWidget.shorts.length ||
         !identical(widget.shorts, oldWidget.shorts)) {
-      _pages = _buildPages(_ads);
+      _layout = _buildPages(_ads);
     }
 
     // Leaving the tab releases the player outright rather than pausing it —
@@ -129,6 +141,9 @@ class _ShortsViewerScreenState extends State<ShortsViewerScreen> {
     if (widget.shorts.length != oldWidget.shorts.length && widget.isActive) {
       _syncControllers();
     }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _loadAds();
+    });
   }
 
   void _releaseAll() {
@@ -147,6 +162,8 @@ class _ShortsViewerScreenState extends State<ShortsViewerScreen> {
     }
     _controllers.clear();
     _pageController.dispose();
+    _opportunities.removeListener(_offersChanged);
+    _opportunities.dispose();
     super.dispose();
   }
 
@@ -208,6 +225,7 @@ class _ShortsViewerScreenState extends State<ShortsViewerScreen> {
   void _onPageChanged(int index) {
     if (index == _current) return;
     setState(() => _current = index);
+    _loadAds();
     // _syncControllers disposes every controller but the visible one, so the
     // Short being swiped away stops rather than playing on underneath.
     _syncControllers();
@@ -260,18 +278,24 @@ class _ShortsViewerScreenState extends State<ShortsViewerScreen> {
               final short = page as VideoItem;
               final controller = _controllers[index];
 
-              return Center(
-                child: AspectRatio(
-                  // 9:16 — a Short is portrait, and letterboxing it into a
-                  // landscape frame is what the regular player did.
-                  aspectRatio: 9 / 16,
-                  child: controller != null
-                      ? VideoPlayerWidget(
-                          controller: controller,
-                          fit: BoxFit.cover,
-                          showControls: true,
-                        )
-                      : _Placeholder(short: short),
+              return VideoFeedContent(
+                key: ValueKey(short.id),
+                active: widget.isActive && index == _current,
+                banner: _layout.banners[index],
+                exposureKey: 'shorts_${short.id}',
+                child: Center(
+                  child: AspectRatio(
+                    // 9:16 — a Short is portrait, and letterboxing it into a
+                    // landscape frame is what the regular player did.
+                    aspectRatio: 9 / 16,
+                    child: controller != null
+                        ? VideoPlayerWidget(
+                            controller: controller,
+                            fit: BoxFit.cover,
+                            showControls: true,
+                          )
+                        : _Placeholder(short: short),
+                  ),
                 ),
               );
             },

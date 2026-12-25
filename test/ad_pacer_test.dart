@@ -1,3 +1,6 @@
+import 'ad_experience_test.dart' as fixture;
+import 'package:vaaradhi/state/app_state.dart';
+import 'package:vaaradhi/core/network/dio_client.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -7,23 +10,20 @@ import 'package:vaaradhi/models/ad_banner.dart';
 import 'package:vaaradhi/widgets/ads/floating_three_d_ad.dart';
 import 'package:vaaradhi/widgets/ads/paced_ads_overlay.dart';
 
-AdBanner _ad(String id, String type) => AdBanner(
-      id: id,
-      imageUrl: 'https://cdn.test/$id.jpg',
-      destinationUrl: '',
-      adType: type,
-      placementZone: 'feed',
-      targetScope: 'global',
-      displayFrequency: 5,
-      ctr: 0,
-    );
+AdBanner _ad(String id, String type) => fixture
+    .offer(type, 'feed', destination: '')
+    .copyWith(id: id, imageUrl: 'https://cdn.test/$id.jpg');
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final pacer = AdPacer.instance;
 
   setUp(() {
+    AppState.instance.deviceId = 'isolated-ad-test';
     SharedPreferences.setMockInitialValues({});
+    final previous = ApiClient.instance.dio.httpClientAdapter;
+    ApiClient.instance.dio.httpClientAdapter = fixture.TraceApi();
+    addTearDown(() => ApiClient.instance.dio.httpClientAdapter = previous);
     pacer.resetForTest();
   });
 
@@ -160,7 +160,7 @@ void main() {
     testWidgets('nothing on screen until the pacer says so', (tester) async {
       await pump(tester, [_ad('s', 'bottom_sticky'), _ad('d', 'three_d')]);
       expect(find.byType(FloatingThreeDAd), findsNothing);
-      expect(find.text('SPONSORED'), findsNothing);
+      expect(find.text('Sponsored'), findsNothing);
     });
 
     testWidgets('floating 3D ad appears, and closing it removes it',
@@ -182,10 +182,10 @@ void main() {
       await pump(tester, [_ad('s', 'bottom_sticky')]);
       use(180);
       await settle(tester);
-      expect(find.text('SPONSORED'), findsOneWidget);
+      expect(find.text('Sponsored'), findsOneWidget);
       use(30);
       await settle(tester);
-      expect(find.text('SPONSORED'), findsNothing);
+      expect(find.text('Sponsored'), findsNothing);
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(minutes: 1));
     });
@@ -194,7 +194,7 @@ void main() {
       await pump(tester, [_ad('s', 'bottom_sticky')], sticky: false);
       use(180);
       await settle(tester);
-      expect(find.text('SPONSORED'), findsNothing);
+      expect(find.text('Sponsored'), findsNothing);
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(minutes: 1));
     });

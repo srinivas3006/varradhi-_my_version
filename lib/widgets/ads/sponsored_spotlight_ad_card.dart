@@ -1,10 +1,9 @@
+import 'ad_badge.dart';
+import 'ad_creative_image.dart';
 import 'dart:async';
 import 'dart:ui';
-import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:cached_network_image/cached_network_image.dart';
-import 'package:url_launcher/url_launcher.dart';
 import '../../models/ad_banner.dart';
 import '../../services/ad_manager.dart';
 import 'ad_viewability_detector.dart';
@@ -57,7 +56,9 @@ class _SponsoredSpotlightAdCardState extends State<SponsoredSpotlightAdCard>
   /// clock: it holds while the video buffers or pauses and ends with it.
   /// Falls back to the clock if the video cannot be played.
   bool get _followsVideo =>
-      widget.ad.videoUrl.trim().isNotEmpty && !_videoFailed;
+      widget.ad.adType == 'video' &&
+      widget.ad.videoUrl.trim().isNotEmpty &&
+      !_videoFailed;
   bool _videoFailed = false;
 
   /// The video failed with no poster before this page was reached: it is
@@ -109,7 +110,7 @@ class _SponsoredSpotlightAdCardState extends State<SponsoredSpotlightAdCard>
     // (display_duration_seconds; 0 means no timer).
     _secondsRemaining = (widget.ad.isInterstitial ||
             widget.ad.isFullScreen ||
-            widget.ad.videoUrl.trim().isNotEmpty)
+            widget.ad.adType == 'video')
         ? widget.durationSeconds
         : 0;
     _startCountdown();
@@ -177,37 +178,8 @@ class _SponsoredSpotlightAdCardState extends State<SponsoredSpotlightAdCard>
   }
 
   Future<void> _handleAdTap() async {
-    if (widget.ad.destinationUrl.isEmpty) return;
-    HapticFeedback.selectionClick();
-    AdManager.instance
-        .recordClick(widget.ad, placementZone: widget.placementZone);
-
-    final uri = Uri.tryParse(widget.ad.destinationUrl);
-    if (uri == null) {
-      if (kDebugMode) {
-        debugPrint('[Ad] unparseable destination');
-      }
-      return;
-    }
-
-    // canLaunchUrl is advisory: it answers false whenever package visibility
-    // hides the handler, which is how a click with a perfectly good
-    // destination ended up doing nothing at all. Try the launch regardless
-    // and let it report its own failure.
-    try {
-      final launched =
-          await launchUrl(uri, mode: LaunchMode.externalApplication);
-      if (!launched) {
-        if (kDebugMode) {
-          debugPrint('[Ad] launch refused, retrying in-app');
-        }
-        await launchUrl(uri, mode: LaunchMode.inAppBrowserView);
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('[Ad] could not open destination: $e');
-      }
-    }
+    await AdManager.instance
+        .openAd(widget.ad, placementZone: widget.placementZone);
   }
 
   @override
@@ -223,6 +195,7 @@ class _SponsoredSpotlightAdCardState extends State<SponsoredSpotlightAdCard>
 
     return AdViewabilityDetector(
       ad: widget.ad,
+      onUnavailable: widget.onClose,
       placementZone: widget.placementZone,
       active: widget.active,
       exposureKey: widget.exposureKey ?? widget.ad.id,
@@ -237,11 +210,11 @@ class _SponsoredSpotlightAdCardState extends State<SponsoredSpotlightAdCard>
             // Blurred, darkened copy of the creative, so the bars left by
             // BoxFit.contain read as deliberate rather than as the ad having
             // failed to load. Cropping this is fine: it is decoration.
-            if (widget.ad.imageUrl.isNotEmpty)
+            if (widget.ad.adType != 'video' && widget.ad.imageUrl.isNotEmpty)
               IgnorePointer(
                 child: ImageFiltered(
-                  imageFilter: ImageFilter.blur(sigmaX: 32, sigmaY: 32),
-                  child: CachedNetworkImage(
+                  imageFilter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                  child: AdCreativeImage(
                     imageUrl: widget.ad.imageUrl,
                     fit: BoxFit.cover,
                     color: Colors.black.withValues(alpha: 0.55),
@@ -264,7 +237,8 @@ class _SponsoredSpotlightAdCardState extends State<SponsoredSpotlightAdCard>
               // floats over them. Video was the feed card in a 9:16 frame —
               // a small player above a white box — not a full-screen ad.
               child: SizedBox.expand(
-                child: widget.ad.videoUrl.isNotEmpty
+                child: widget.ad.adType == 'video' &&
+                        widget.ad.videoUrl.isNotEmpty
                     ? AdActivityScope(
                         active: widget.active,
                         child: VideoAdCard(
@@ -272,6 +246,7 @@ class _SponsoredSpotlightAdCardState extends State<SponsoredSpotlightAdCard>
                           placementZone: widget.placementZone,
                           exposureKey: widget.exposureKey ?? widget.ad.id,
                           fullScreen: true,
+                          showDisclosure: false,
                           onProgress: _onVideoProgress,
                           onCompleted: _onVideoCompleted,
                           onFailed: _onVideoFailed,
@@ -283,23 +258,15 @@ class _SponsoredSpotlightAdCardState extends State<SponsoredSpotlightAdCard>
                     // edge is never cropped away (FullScreenAdImage).
                     : FullScreenAdImage(
                         imageUrl: widget.ad.imageUrl,
-                        errorBuilder: (context) => Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            const Icon(Icons.campaign_rounded,
-                                size: 64, color: Colors.white54),
-                            const SizedBox(height: 12),
-                            Text(
-                              widget.ad.title,
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 16,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ],
-                        ),
+                        errorBuilder: (_) {
+                          _skipWhenReached = true;
+                          WidgetsBinding.instance.addPostFrameCallback((_) {
+                            if (mounted && widget.active) {
+                              _handleClose(isManualDismiss: false);
+                            }
+                          });
+                          return const SizedBox.shrink();
+                        },
                       ),
               ),
             ),
@@ -317,90 +284,69 @@ class _SponsoredSpotlightAdCardState extends State<SponsoredSpotlightAdCard>
             Positioned(
               top: topPadding + 14,
               left: 16,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(4),
-                child: BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: 8, sigmaY: 8),
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.62),
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          'Ad',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 0.2,
-                          ),
-                        ),
-                        SizedBox(width: 3),
-                        Icon(Icons.info_outline,
-                            color: Colors.white70, size: 11),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
+              child: const AdBadge(label: 'Sponsored'),
             ),
 
             // Top-Right: Frosted Countdown & Dismiss Pill
             Positioned(
               top: topPadding + 14,
               right: 16,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(24),
-                child: BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.6),
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: _handleClose,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  child: Center(
+                    widthFactor: 1,
+                    heightFactor: 1,
+                    child: ClipRRect(
                       borderRadius: BorderRadius.circular(24),
-                      border: Border.all(color: Colors.white24, width: 0.8),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 6),
-                          child: Text(
-                            _secondsRemaining > 0
-                                ? 'Skip $_secondsRemaining'
-                                : 'Skip',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w800,
-                            ),
+                      child: BackdropFilter(
+                        filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.6),
+                            borderRadius: BorderRadius.circular(24),
+                            border:
+                                Border.all(color: Colors.white24, width: 0.8),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Padding(
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 4),
+                                child: Text(
+                                  _secondsRemaining > 0
+                                      ? 'Skip $_secondsRemaining'
+                                      : 'Skip',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              Container(
+                                width: 24,
+                                height: 24,
+                                decoration: const BoxDecoration(
+                                  color: Colors.white24,
+                                  shape: BoxShape.circle,
+                                ),
+                                child: const Icon(
+                                  Icons.close_rounded,
+                                  color: Colors.white,
+                                  size: 15,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                        const SizedBox(width: 4),
-                        InkWell(
-                          onTap: _handleClose,
-                          borderRadius: BorderRadius.circular(16),
-                          child: Container(
-                            width: 28,
-                            height: 28,
-                            decoration: const BoxDecoration(
-                              color: Colors.white24,
-                              shape: BoxShape.circle,
-                            ),
-                            child: const Icon(
-                              Icons.close_rounded,
-                              color: Colors.white,
-                              size: 17,
-                            ),
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                 ),

@@ -181,11 +181,16 @@ void main() {
       expect(a.requests.first.path, '/api/v1/analytics/events/bulk/');
     });
 
-    test('400: the bad batch is dropped so later events still go', () async {
+    test(
+        '400 without indexes: preserve the batch for review outside the send queue',
+        () async {
       final q = _queue(_Adapter([400, 202]));
       await q.trackContent('article_open', _story());
       await q.flush();
       expect(q.pending, isEmpty);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString(AnalyticsQueue.quarantineKey),
+          contains('batch_review_400'));
     });
 
     test('5xx, 429 and 401: events kept for a retry', () async {

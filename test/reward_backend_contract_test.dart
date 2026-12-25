@@ -20,6 +20,28 @@ void main() {
     expect(w.minimumWithdrawalCoins, 5);
   });
 
+  test('wallet refuses missing or invalid withdrawal terms', () {
+    const data = <String, dynamic>{
+      'available_coins': 72,
+      'coin_value_rupees': '2.50',
+      'available_value_rupees': '180.00',
+      'minimum_withdrawal_coins': 12,
+    };
+    for (final field in data.keys) {
+      expect(() => RewardWallet.fromJson({...data}..remove(field)),
+          throwsFormatException);
+    }
+    for (final invalid in ['NaN', 'Infinity', 'bad', '0', '-1']) {
+      expect(
+          () => RewardWallet.fromJson({...data, 'coin_value_rupees': invalid}),
+          throwsFormatException);
+    }
+    expect(
+        () => RewardWallet.fromJson({...data, 'minimum_withdrawal_coins': 1.5}),
+        throwsFormatException);
+    expect(RewardWallet.fromJson(data).minimumWithdrawalCoins, 12);
+  });
+
   test('created payout: amount_rupees, requested_at, payment_reference', () {
     final p = RewardPayout.fromJson({
       'id': 'payout-uuid',
@@ -95,6 +117,23 @@ void main() {
           fields);
       expect(msg, 'Insufficient available coins.');
       expect(fields['coins_requested'], 'Insufficient available coins.');
+    });
+
+    test('contact errors highlight payment details', () {
+      final fields = <String, String>{};
+      const message = 'Provide payout mobile, UPI ID, or account name.';
+      final msg = payoutErrorMessage(
+          err(400, {
+            'errors': {
+              'details': {
+                'error_code': 'BAD_REQUEST',
+                'non_field_errors': [message]
+              }
+            }
+          }),
+          fields);
+      expect(msg, message);
+      expect(fields['payout_contact'], message);
     });
 
     test('429 / 5xx / offline get a clear message', () {

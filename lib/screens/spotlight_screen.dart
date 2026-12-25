@@ -7,6 +7,7 @@ class SpotlightScreen extends StatelessWidget {
   final int? initialStoryIndex;
   final String? initialCategory;
   final bool isLocal;
+  final bool startup;
 
   /// A story opened from a notification, shown as the first card.
   final NewsArticle? pinnedArticle;
@@ -17,6 +18,7 @@ class SpotlightScreen extends StatelessWidget {
     this.initialStoryIndex,
     this.initialCategory,
     this.isLocal = false,
+    this.startup = false,
     this.pinnedArticle,
   });
 
@@ -27,6 +29,7 @@ class SpotlightScreen extends StatelessWidget {
       initialStoryIndex: initialStoryIndex,
       initialCategory: initialCategory,
       isLocal: isLocal,
+      startup: startup,
       pinnedArticle: pinnedArticle,
     );
   }

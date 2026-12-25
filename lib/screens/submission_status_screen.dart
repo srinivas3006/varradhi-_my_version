@@ -1,3 +1,4 @@
+import '../features/growth/growth_screen.dart';
 import 'dart:async';
 
 import 'package:cached_network_image/cached_network_image.dart';
@@ -286,6 +287,11 @@ class _SubmissionStatusScreenState extends State<SubmissionStatusScreen>
       padding: const EdgeInsets.all(16),
       children: [
         _header(status),
+        if (const {'approved', 'published'}
+            .contains(status.reporterStatus.toLowerCase()))
+          GrowthEntry(
+              id: widget.submissionId,
+              title: status.title.isEmpty ? widget.initialTitle : status.title),
         const SizedBox(height: 16),
         _nextActionCard(status),
         if (status.reviewNote.isNotEmpty) ...[

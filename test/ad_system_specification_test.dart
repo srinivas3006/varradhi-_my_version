@@ -3,6 +3,9 @@ import 'package:vaaradhi/models/ad_banner.dart';
 import 'package:vaaradhi/core/ads/ad_type_resolver.dart';
 import 'package:vaaradhi/core/ads/ad_event_queue.dart';
 import 'package:vaaradhi/services/ad_manager.dart';
+import 'package:vaaradhi/core/network/dio_client.dart';
+import 'package:vaaradhi/state/app_state.dart';
+import 'ad_experience_test.dart' show offer, TraceApi;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -204,41 +207,46 @@ void main() {
       expect(second, isNotNull);
     });
 
-    test('6. Tracks all supported ad lifecycle event types', () {
-      final ad = AdBanner(
-        id: 'ad_event_spec',
-        imageUrl: 'https://cdn.example.com/test.jpg',
-        destinationUrl: 'https://example.com/dest',
-        adType: 'native',
-        placementZone: 'feed',
-        targetScope: 'global',
-        displayFrequency: 4,
-        ctr: 1.0,
-      );
-
-      // Impression
-      manager.recordImpression(ad, placementZone: 'feed', contextKey: 'ctx1');
-      expect(AdEventQueue.instance.pendingCount, 1);
-
-      // Viewability
-      manager.recordViewability(ad, placementZone: 'feed', contextKey: 'ctx1');
-      expect(AdEventQueue.instance.pendingCount, 2);
-
-      // Click
-      manager.recordClick(ad, placementZone: 'feed');
-      expect(AdEventQueue.instance.pendingCount, 3);
-
-      // Dismiss
-      manager.recordDismiss(ad, placementZone: 'feed');
-      expect(AdEventQueue.instance.pendingCount, 4);
-
-      // Skip
-      manager.recordSkip(ad, placementZone: 'feed');
-      expect(AdEventQueue.instance.pendingCount, 5);
-
-      // Hide
-      manager.recordHide(ad, placementZone: 'feed');
-      expect(AdEventQueue.instance.pendingCount, 6);
+    testWidgets('6. Tracks all supported V2 ad lifecycle events', (t) async {
+      final dio = ApiClient.instance.dio;
+      final previous = dio.httpClientAdapter;
+      final device = AppState.instance.deviceId;
+      final api = TraceApi();
+      dio.httpClientAdapter = api;
+      AppState.instance.deviceId = 'offline-ad-spec';
+      addTearDown(() {
+        dio.httpClientAdapter = previous;
+        AppState.instance.deviceId = device;
+      });
+      final ad = offer('native', 'feed');
+      manager.recordImpression(ad);
+      manager.recordViewability(ad,
+          visibleFraction: 1, visibleDurationMs: 1000);
+      await t.pump();
+      Uri? destination;
+      manager.recordClick(ad).then((value) => destination = value);
+      for (var i = 0; i < 10; i++) {
+        await t.pump(const Duration(milliseconds: 20));
+      }
+      expect(destination, Uri.parse('https://advertiser.invalid/bound'));
+      manager.recordDismiss(ad);
+      manager.recordSkip(ad);
+      manager.recordHide(ad);
+      for (var i = 0; i < 10; i++) {
+        await t.pump(const Duration(milliseconds: 20));
+      }
+      expect(api.calls.map((r) => r.data['event_type'] ?? r.path), [
+        'impression',
+        'viewability',
+        '/api/v1/ads/click-through/',
+        'dismiss',
+        'skip',
+        'hide'
+      ]);
+      for (final request in api.calls) {
+        expect(request.data['exposure_id'], ad.exposureId);
+      }
+      expect(AdEventQueue.instance.pendingCount, isZero);
     });
   });
 }

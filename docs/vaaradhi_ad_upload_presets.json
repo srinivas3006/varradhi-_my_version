@@ -1,0 +1,141 @@
+{
+  "units": "px",
+  "ratioPolicy": "advisory",
+  "formats": [
+    {
+      "ad_type": "banner",
+      "label": "Banner",
+      "media": "image",
+      "recommended": {
+        "width": 1200,
+        "height": 300,
+        "ratio": "4:1"
+      }
+    },
+    {
+      "ad_type": "box",
+      "label": "Box",
+      "media": "image",
+      "recommended": {
+        "width": 1200,
+        "height": 1000,
+        "ratio": "6:5"
+      }
+    },
+    {
+      "ad_type": "three_d",
+      "label": "3D billboard",
+      "media": "image",
+      "recommended": {
+        "width": 1080,
+        "height": 2340,
+        "ratio": "6:13"
+      },
+      "inline": {
+        "width": 1150,
+        "height": 1000,
+        "ratio": "23:20"
+      }
+    },
+    {
+      "ad_type": "interstitial",
+      "label": "Interstitial",
+      "media": "image",
+      "recommended": {
+        "width": 1080,
+        "height": 2340,
+        "ratio": "6:13"
+      }
+    },
+    {
+      "ad_type": "native",
+      "label": "Native",
+      "media": "image",
+      "recommended": {
+        "width": 1200,
+        "height": 628,
+        "ratio": "300:157"
+      }
+    },
+    {
+      "ad_type": "video",
+      "label": "Video",
+      "media": "video",
+      "recommended": {
+        "width": 1080,
+        "height": 2340,
+        "ratio": "6:13"
+      },
+      "inline": {
+        "width": 1920,
+        "height": 1080,
+        "ratio": "16:9"
+      }
+    },
+    {
+      "ad_type": "poster",
+      "label": "Poster",
+      "media": "image",
+      "recommended": {
+        "width": 1080,
+        "height": 2340,
+        "ratio": "6:13"
+      },
+      "inline": {
+        "width": 1080,
+        "height": 1350,
+        "ratio": "4:5"
+      }
+    },
+    {
+      "ad_type": "sponsored_card",
+      "label": "Sponsored card",
+      "media": "image",
+      "recommended": {
+        "width": 1200,
+        "height": 900,
+        "ratio": "4:3"
+      }
+    },
+    {
+      "ad_type": "breaking_strip",
+      "label": "Breaking strip",
+      "media": "image",
+      "recommended": {
+        "width": 1200,
+        "height": 150,
+        "ratio": "8:1"
+      }
+    },
+    {
+      "ad_type": "local_listing",
+      "label": "Local listing",
+      "media": "image",
+      "recommended": {
+        "width": 1200,
+        "height": 800,
+        "ratio": "3:2"
+      }
+    },
+    {
+      "ad_type": "full_screen",
+      "label": "Full screen",
+      "media": "image",
+      "recommended": {
+        "width": 1080,
+        "height": 2340,
+        "ratio": "6:13"
+      }
+    },
+    {
+      "ad_type": "bottom_sticky",
+      "label": "Bottom sticky",
+      "media": "image",
+      "recommended": {
+        "width": 1200,
+        "height": 240,
+        "ratio": "5:1"
+      }
+    }
+  ]
+}

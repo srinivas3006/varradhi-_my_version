@@ -38,6 +38,12 @@ void main() {
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    state.isLoggedIn = true;
+    state.authToken = 'profile-test-only';
+    addTearDown(() {
+      state.isLoggedIn = false;
+      state.authToken = null;
+    });
     state.profileImageUrl = null;
     state.profileImagePath = null;
     state.userName = 'Old Name';

@@ -4,10 +4,8 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   final src = File('lib/screens/news_detail_screen.dart').readAsStringSync();
-  final code = src
-      .split('\n')
-      .where((l) => !l.trimLeft().startsWith('//'))
-      .join('\n');
+  final code =
+      src.split('\n').where((l) => !l.trimLeft().startsWith('//')).join('\n');
 
   group('there is one share control, not three', () {
     test('only a single share icon remains', () {
@@ -29,8 +27,10 @@ void main() {
   });
 
   group('the ad slot runs for every article kind', () {
-    test('an article-zone banner is placed', () {
-      expect(code, contains("BannerAdSlot(placementZone: 'article')"));
+    test('a multi-format article slot is placed', () {
+      expect(
+          RegExp(r"ZoneAdSlot\(\s*(?:key: [^\n]+,\s*)?placementZone:\s*'article'").hasMatch(code),
+          isTrue);
     });
 
     test('nothing on the screen is gated on citizen vs desk', () {

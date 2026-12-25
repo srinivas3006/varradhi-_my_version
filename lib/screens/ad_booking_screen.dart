@@ -51,6 +51,7 @@ class _AdBookingScreenState extends State<AdBookingScreen> {
   bool _loading = true;
   bool _loadFailed = false;
   bool _isSubmitting = false;
+  bool _submissionUncertain = false;
   AdBookingError? _error;
 
   AdPricingCatalog? _catalog;
@@ -153,7 +154,7 @@ class _AdBookingScreenState extends State<AdBookingScreen> {
   String? _fieldError(String field) => _error?.fields[field];
 
   Future<void> _submitBooking() async {
-    if (_isSubmitting) return;
+    if (_isSubmitting || _submissionUncertain) return;
     final pkg = _selected;
     final catalog = _catalog;
     final needsFormat = catalog != null && catalog.formats.isNotEmpty;
@@ -201,18 +202,27 @@ class _AdBookingScreenState extends State<AdBookingScreen> {
       });
     } catch (e) {
       if (!mounted) return;
-      final error = e is DioException
-          ? AdBookingError.from(
-              e.type == DioExceptionType.badResponse
-                  ? e.response?.statusCode
-                  : null,
-              e.response?.data)
-          : const AdBookingError(
-              message: 'బుకింగ్ సమర్పించలేకపోయాం. మళ్లీ ప్రయత్నించండి.',
-              retryable: true);
+      final ambiguous = e is DioException &&
+          e.response == null &&
+          e.type != DioExceptionType.connectionTimeout;
+      final error = ambiguous
+          ? const AdBookingError(
+              message:
+                  'Your enquiry may have been submitted. Please check with support before submitting again.',
+              retryable: false)
+          : e is DioException
+              ? AdBookingError.from(
+                  e.type == DioExceptionType.badResponse
+                      ? e.response?.statusCode
+                      : null,
+                  e.response?.data)
+              : const AdBookingError(
+                  message: 'బుకింగ్ సమర్పించలేకపోయాం. మళ్లీ ప్రయత్నించండి.',
+                  retryable: true);
       // Everything typed stays in the form.
       setState(() {
         _error = error;
+        _submissionUncertain = ambiguous;
         _isSubmitting = false;
       });
       if (error.refreshOptions) {
@@ -1069,7 +1079,9 @@ class _AdBookingScreenState extends State<AdBookingScreen> {
                         if (error.retryable)
                           TextButton(
                             key: const Key('ad_booking_retry'),
-                            onPressed: _isSubmitting ? null : _submitBooking,
+                            onPressed: (_isSubmitting || _submissionUncertain)
+                                ? null
+                                : _submitBooking,
                             child: const Text('మళ్లీ'),
                           ),
                       ],
@@ -1088,7 +1100,9 @@ class _AdBookingScreenState extends State<AdBookingScreen> {
                           borderRadius: BorderRadius.circular(16)),
                       elevation: 0,
                     ),
-                    onPressed: (_isSubmitting || selected == null)
+                    onPressed: (_isSubmitting ||
+                            _submissionUncertain ||
+                            selected == null)
                         ? null
                         : _submitBooking,
                     child: _isSubmitting

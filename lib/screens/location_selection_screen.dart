@@ -40,7 +40,7 @@ class _LocationSelectionScreenState extends State<_LocationSelectionScreen> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      context.read<LocationProvider>().load();
+      if (mounted) context.read<LocationProvider>().load();
     });
   }
 
@@ -51,6 +51,9 @@ class _LocationSelectionScreenState extends State<_LocationSelectionScreen> {
   }
 
   Future<void> _apply(Future<bool> Function() action) async {
+    if (context.read<LocationProvider>().isApplying) return;
+    FocusScope.of(context).unfocus();
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
     final ok = await action();
     if (!mounted) return;
     if (ok) {
@@ -105,7 +108,7 @@ class _LocationSelectionScreenState extends State<_LocationSelectionScreen> {
       ),
     );
     if (!mounted || chosen == null) return;
-    await _apply(() => provider.apply(chosen));
+    await _apply(() => provider.apply(chosen, source: "gps"));
   }
 
   void _showDetectFailure(LocationDetectFailure failure) {
@@ -186,6 +189,7 @@ class _LocationSelectionScreenState extends State<_LocationSelectionScreen> {
       body: SafeArea(
         child: Column(
           children: [
+            if (provider.isApplying) const LinearProgressIndicator(),
             // GPS Location Action Button
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
@@ -193,8 +197,9 @@ class _LocationSelectionScreenState extends State<_LocationSelectionScreen> {
                 width: double.infinity,
                 height: 48,
                 child: ElevatedButton.icon(
-                  onPressed:
-                      provider.isDetecting ? null : () => _detect(provider),
+                  onPressed: provider.isDetecting || provider.isApplying
+                      ? null
+                      : () => _detect(provider),
                   style: ElevatedButton.styleFrom(
                     backgroundColor: AppColors.primary,
                     foregroundColor: Colors.white,

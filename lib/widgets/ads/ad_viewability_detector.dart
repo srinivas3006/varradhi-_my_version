@@ -3,8 +3,12 @@ import 'package:flutter/material.dart';
 import 'package:visibility_detector/visibility_detector.dart';
 import '../../models/ad_banner.dart';
 import '../../services/ad_manager.dart';
+import '../../state/app_state.dart';
+import '../../core/ads/ad_exposure_tracker.dart';
+import '../../core/ads/ad_placement.dart';
+import '../../core/widgets/arc_flex.dart';
+import 'ad_creative_image.dart';
 
-/// Carries Spotlight activity through the existing specialized ad widgets.
 class AdActivityScope extends InheritedWidget {
   final bool active;
   const AdActivityScope(
@@ -17,7 +21,6 @@ class AdActivityScope extends InheritedWidget {
       active != oldWidget.active;
 }
 
-/// Counts an exposure only after continuous foreground visibility.
 class AdViewabilityDetector extends StatefulWidget {
   final AdBanner ad;
   final String placementZone;
@@ -27,121 +30,197 @@ class AdViewabilityDetector extends StatefulWidget {
   final double minVisibilityFraction;
   final Duration impressionDwell;
   final Duration viewabilityDwell;
-
-  const AdViewabilityDetector({
-    super.key,
-    required this.ad,
-    this.placementZone = 'feed',
-    this.exposureKey,
-    required this.child,
-    this.active = true,
-    this.minVisibilityFraction = 0.5,
-    this.impressionDwell = const Duration(seconds: 1),
-    this.viewabilityDwell = const Duration(seconds: 1),
-  });
-
+  final VoidCallback? onUnavailable;
+  const AdViewabilityDetector(
+      {super.key,
+      required this.ad,
+      this.placementZone = 'feed',
+      this.exposureKey,
+      required this.child,
+      this.active = true,
+      this.minVisibilityFraction = .5,
+      this.impressionDwell = Duration.zero,
+      this.viewabilityDwell = const Duration(seconds: 1),
+      this.onUnavailable});
   @override
   State<AdViewabilityDetector> createState() => _AdViewabilityDetectorState();
 }
 
 class _AdViewabilityDetectorState extends State<AdViewabilityDetector>
     with WidgetsBindingObserver {
-  static int _nextExposure = 0;
-  late String _instanceExposure;
-  Timer? _impressionTimer;
-  Timer? _viewabilityTimer;
-  bool _impressionFired = false;
-  bool _viewabilityFired = false;
-  bool _visible = false;
-  bool _scopeActive = true;
-  bool _foreground = true;
-  String get _exposure => widget.exposureKey ?? _instanceExposure;
-
+  Timer? _impressionTimer, _viewTimer, _expiryTimer;
+  bool _painted = false, _impression = false, _viewed = false;
+  bool _scopeActive = true, _foreground = true, _routeVisible = true;
+  double _fraction = 0, _minimumFraction = 1;
+  final _creativeFractions = <Object, double>{};
+  DateTime? _since;
+  bool _unavailableNotified = false;
+  bool get _valid => AdExposureTracker.instance
+      .valid(widget.ad, AdPlacement.canonical(widget.placementZone));
+  bool get _eligible =>
+      mounted &&
+      _valid &&
+      widget.active &&
+      _scopeActive &&
+      _foreground &&
+      _routeVisible &&
+      _painted &&
+      _fraction >= widget.minVisibilityFraction.clamp(.5, 1.0);
   @override
   void initState() {
     super.initState();
-    _instanceExposure = 'exposure_${_nextExposure++}';
+    WidgetsBinding.instance.addObserver(this);
+    AppState.instance.addListener(_contextChanged);
+    AdExposureTracker.instance.addListener(_contextChanged);
     _foreground = WidgetsBinding.instance.lifecycleState == null ||
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
-    WidgetsBinding.instance.addObserver(this);
+    _scheduleExpiry();
+  }
+
+  void _scheduleExpiry() {
+    _expiryTimer?.cancel();
+    final until =
+        widget.ad.exposureExpiresAt?.subtract(const Duration(seconds: 5));
+    if (until != null) {
+      _expiryTimer = Timer(until.difference(DateTime.now()), _contextChanged);
+    }
+  }
+
+  void _contextChanged() {
+    if (!mounted) {
+      return;
+    }
+    _sync();
+    setState(() {});
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _scopeActive = AdActivityScope.isActive(context);
-    _syncTimers();
+    _scopeActive =
+        AdActivityScope.isActive(context) && ArcPageVisibility.flatOf(context);
+    _routeVisible = ModalRoute.of(context)?.isCurrent ?? true;
+    _sync();
   }
 
   @override
   void didUpdateWidget(covariant AdViewabilityDetector oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.ad.id != widget.ad.id ||
-        oldWidget.exposureKey != widget.exposureKey ||
-        oldWidget.placementZone != widget.placementZone) {
-      _cancelTimers();
-      _impressionFired = false;
-      _viewabilityFired = false;
-      _visible = false;
-      _instanceExposure = 'exposure_${_nextExposure++}';
+    if (oldWidget.ad.exposureId != widget.ad.exposureId) {
+      _cancelQualification();
+      _painted = false;
+      _impression = false;
+      _viewed = false;
+      _fraction = 0;
+      _creativeFractions.clear();
+      _unavailableNotified = false;
+      _scheduleExpiry();
     }
-    _syncTimers();
+    _sync();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _foreground = state == AppLifecycleState.resumed;
-    _syncTimers();
+    _sync();
   }
 
-  void _cancelTimers() {
+  void _cancelQualification() {
     _impressionTimer?.cancel();
-    _viewabilityTimer?.cancel();
+    _viewTimer?.cancel();
     _impressionTimer = null;
-    _viewabilityTimer = null;
+    _viewTimer = null;
+    _since = null;
+    _minimumFraction = 1;
   }
 
-  bool get _eligible =>
-      mounted && widget.active && _scopeActive && _visible && _foreground;
-
-  void _syncTimers() {
+  void _sync() {
     if (!_eligible) {
-      _cancelTimers();
+      _cancelQualification();
       return;
     }
-    if (!_impressionFired && _impressionTimer == null) {
-      _impressionTimer = Timer(widget.impressionDwell, () {
-        if (!_eligible || _impressionFired) return;
-        _impressionFired = true;
-        AdManager.instance.recordImpression(widget.ad,
-            placementZone: widget.placementZone, contextKey: _exposure);
+    _since ??= DateTime.now();
+    if (_fraction < _minimumFraction) _minimumFraction = _fraction;
+    if (!_impression && _impressionTimer == null) {
+      _impressionTimer = Timer(Duration.zero, () {
+        if (!_eligible) {
+          return;
+        }
+        _impression = true;
+        AdManager.instance
+            .recordImpression(widget.ad, placementZone: widget.placementZone);
       });
     }
-    if (!_viewabilityFired && _viewabilityTimer == null) {
-      _viewabilityTimer = Timer(widget.viewabilityDwell, () {
-        if (!_eligible || _viewabilityFired) return;
-        _viewabilityFired = true;
+    final required = widget.ad.adType.toLowerCase() == 'video'
+        ? const Duration(seconds: 2)
+        : const Duration(seconds: 1);
+    final dwell =
+        widget.viewabilityDwell > required ? widget.viewabilityDwell : required;
+    if (!_viewed && _viewTimer == null) {
+      _viewTimer = Timer(dwell, () {
+        if (!_eligible || _since == null) {
+          return;
+        }
+        _viewed = true;
         AdManager.instance.recordViewability(widget.ad,
-            placementZone: widget.placementZone, contextKey: _exposure);
+            placementZone: widget.placementZone,
+            visibleFraction: _minimumFraction,
+            visibleDurationMs: dwell.inMilliseconds);
       });
     }
+  }
+
+  void _paintedCreative() {
+    if (!mounted || !_valid) {
+      return;
+    }
+    _painted = true;
+    _sync();
   }
 
   @override
   void dispose() {
-    _cancelTimers();
+    _cancelQualification();
+    _expiryTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
+    AppState.instance.removeListener(_contextChanged);
+    AdExposureTracker.instance.removeListener(_contextChanged);
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) => VisibilityDetector(
-        key: ValueKey(
-            'ad_${widget.ad.id}_${widget.placementZone}_${_exposure}_$_instanceExposure'),
-        onVisibilityChanged: (info) {
-          _visible = info.visibleFraction >= widget.minVisibilityFraction;
-          _syncTimers();
-        },
-        child: widget.child,
-      );
+  Widget build(BuildContext context) {
+    if (!_valid) {
+      if (!_unavailableNotified &&
+          widget.active &&
+          _scopeActive &&
+          _routeVisible) {
+        _unavailableNotified = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) widget.onUnavailable?.call();
+        });
+      }
+      return const SizedBox.shrink();
+    }
+    return VisibilityDetector(
+      key: ValueKey(
+          'ad_offer_${widget.ad.exposureId}_${identityHashCode(this)}'),
+      onVisibilityChanged: (info) {
+        if (info.visibleFraction == 0) _fraction = 0;
+        _sync();
+      },
+      child: KeyedSubtree(
+          key: ValueKey(widget.ad.exposureId),
+          child: AdRenderSignal(
+              onPaint: _paintedCreative,
+              onVisibility: (key, fraction) {
+                if (!mounted) return;
+                _creativeFractions[key] = fraction;
+                _fraction = _creativeFractions.values.fold<double>(
+                    0, (largest, value) => value > largest ? value : largest);
+                _sync();
+              },
+              child: widget.child)),
+    );
+  }
 }

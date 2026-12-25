@@ -1,0 +1,7 @@
+from django.apps import AppConfig
+
+
+class UgcConfig(AppConfig):
+    default_auto_field = 'django.db.models.BigAutoField'
+    name = 'apps.ugc'
+    verbose_name = 'User Generated Content'

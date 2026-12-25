@@ -13,6 +13,7 @@ import '../theme/app_theme.dart';
 import '../state/app_state.dart';
 import '../widgets/auth/auth_ui.dart';
 import '../widgets/ugc_location_sheet.dart';
+import '../widgets/ugc/creator_form_ui.dart';
 import '../repositories/ugc_draft_repository.dart';
 import 'account_signup_screen.dart';
 import 'ugc_phone_verify_screen.dart';
@@ -66,11 +67,8 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
       _controller.setDescription(_captionController.text);
     });
 
-    // Always start with a fresh clean slate so the screen never holds previous article data
-    _titleController.clear();
-    _captionController.clear();
-    _controller.reset();
-    unawaited(UgcDraftRepository.instance.clearDraft());
+    // New controllers are already empty. Do not reset here: recovery above
+    // must finish before any decision to clear an unfinished submission.
 
     // A guest is not bounced to the login route on open: build() shows the
     // "log in to post news" page, whose button starts login. Once logged in,
@@ -90,6 +88,11 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
   void _onAppStateChanged() {
     final next = _currentGate;
     if (next == _gate || !mounted) return;
+    if (_gate.$1 && !next.$1) {
+      _titleController.clear();
+      _captionController.clear();
+      unawaited(_controller.reset());
+    }
     setState(() => _gate = next);
   }
 
@@ -146,8 +149,8 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
   }
 
   Future<bool> _confirmDiscard() async {
-    if (!_controller.hasUnsavedChanges &&
-        !_controller.isSubmittingOrUploading) {
+    if (_controller.isSubmittingOrUploading) return false;
+    if (!_controller.hasUnsavedChanges) {
       return true;
     }
     final discard = await showDialog<bool>(
@@ -180,6 +183,11 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
   }
 
   void _onSubmitPressed() {
+    if (_checkingVerification ||
+        _verificationOpen ||
+        _controller.isSubmittingOrUploading) {
+      return;
+    }
     if (_titleController.text.trim().isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('దయచేసి వార్తకు శీర్షికను నమోదు చేయండి.')),
@@ -474,23 +482,38 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
   /// bound once per account and the backend has no change-mobile flow.
   Widget _buildVerifiedMobileRow() {
     final verified = AppState.instance.uploadVerified;
-    final color = verified ? Colors.green.shade700 : AppColors.textMuted;
-    return Row(
-      children: [
-        Icon(verified ? Icons.verified_rounded : Icons.phone_android_rounded,
-            size: 18, color: color),
-        const SizedBox(width: 8),
-        Expanded(
-          child: Text(
-            verified
-                ? 'ధృవీకరించిన మొబైల్: +91 ${IndianMobile.format(AppState.instance.ugcVerifiedMobile)}'
-                : 'మొదటి పోస్ట్‌కు ముందు ఒకసారి మొబైల్ ధృవీకరణ అవసరం',
-            style: TextStyle(
-                fontSize: 12.5, fontWeight: FontWeight.w600, color: color),
-          ),
+    final colors = Theme.of(context).colorScheme;
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final color = verified
+        ? (dark ? const Color(0xFF8FD7AE) : const Color(0xFF246B45))
+        : colors.onSurfaceVariant;
+    return Container(
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          color: verified
+              ? color.withValues(alpha: .08)
+              : creatorMutedSurface(context),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: color.withValues(alpha: .2)),
         ),
-      ],
-    );
+        child: Row(
+          children: [
+            Icon(
+                verified ? Icons.verified_rounded : Icons.phone_android_rounded,
+                size: 18,
+                color: color),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                verified
+                    ? 'ధృవీకరించిన మొబైల్: +91 ${IndianMobile.format(AppState.instance.ugcVerifiedMobile)}'
+                    : 'మొదటి పోస్ట్‌కు ముందు ఒకసారి మొబైల్ ధృవీకరణ అవసరం',
+                style: TextStyle(
+                    fontSize: 12.5, fontWeight: FontWeight.w600, color: color),
+              ),
+            ),
+          ],
+        ));
   }
 
   Widget _buildReporterOnboarding() {
@@ -620,7 +643,9 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
     final isSecondaryRoute = !(ModalRoute.of(context)?.isFirst ?? true);
 
     final formScaffold = Scaffold(
-      backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+      backgroundColor: isDark
+          ? Theme.of(context).scaffoldBackgroundColor
+          : const Color(0xFFF5F6F8),
       appBar: AppBar(
         leading: isSecondaryRoute
             ? IconButton(
@@ -645,18 +670,8 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
                 },
               )
             : null,
-        title: const Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('వార్తను పోస్ట్ చేయండి',
-                style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700)),
-            Text('మీ ప్రాంతంలో జరుగుతున్న విశేషాలను పంచుకోండి',
-                style: TextStyle(
-                    fontSize: 11,
-                    color: AppColors.textMuted,
-                    fontWeight: FontWeight.normal)),
-          ],
-        ),
+        title: const Text('వార్తను పోస్ట్ చేయండి',
+            style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800)),
         // As a tab there is no back button, and 0 left the title touching
         // the screen edge; line it up with the form's 20px gutter instead.
         titleSpacing: isSecondaryRoute ? 0 : 20,
@@ -671,615 +686,631 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
       ),
       body: SafeArea(
         child: SingleChildScrollView(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              // Missing Local Files Warning
-              if (_controller.missingFilesWarning.isNotEmpty) ...[
-                Container(
-                  margin: const EdgeInsets.only(bottom: 14),
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: Colors.orange.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: Colors.orange.shade400),
-                  ),
-                  child: const Row(
-                    children: [
-                      Icon(Icons.warning_amber_rounded,
-                          color: Colors.orange, size: 20),
-                      SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          'జతచేసిన కొన్ని మీడియా ఫైళ్లు మీ పరికరంలో అందుబాటులో లేవు. దయచేసి వాటిని మళ్లీ జతచేయండి.',
-                          style: TextStyle(
-                              fontSize: 12,
-                              color: Colors.orange,
-                              fontWeight: FontWeight.w500),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-
-              const Text('వార్తా రకం',
-                  style: TextStyle(
-                      fontWeight: FontWeight.w700,
-                      fontSize: 12,
-                      letterSpacing: 0.5)),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: _typeCard(
-                      icon: '🖼️',
-                      label: 'ఫోటో వార్త',
-                      selected: _controller.type == PostType.image,
-                      onTap: () => _controller.setType(PostType.image),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: _typeCard(
-                      icon: '🎥',
-                      label: 'వీడియో వార్త',
-                      selected: _controller.type == PostType.video,
-                      onTap: () => _controller.setType(PostType.video),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 16),
-
-              // Upload Box
-              GestureDetector(
-                onTap: _controller.isSubmittingOrUploading
-                    ? null
-                    : _showMediaPickerSheet,
-                child: Container(
-                  height: 150,
-                  width: double.infinity,
-                  decoration: BoxDecoration(
-                    color: hasMedia
-                        ? Colors.black
-                        : (isDark
-                            ? Colors.white.withValues(alpha: 0.05)
-                            : const Color(0xFFFBFBFC)),
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(
-                        color:
-                            isDark ? Colors.white24 : const Color(0xFFD6D9E0),
-                        style: hasMedia ? BorderStyle.solid : BorderStyle.none,
-                        width: 1.5),
-                    image: hasMedia && _controller.type == PostType.image
-                        ? DecorationImage(
-                            image: FileImage(
-                                File(_controller.selectedImagePaths.first)),
-                            fit: BoxFit.cover,
-                            colorFilter: ColorFilter.mode(
-                                Colors.black.withValues(alpha: 0.3),
-                                BlendMode.darken),
-                          )
-                        : null,
-                  ),
-                  child: hasMedia
-                      ? Stack(
-                          children: [
-                            // A real first-frame preview of the chosen video.
-                            if (_controller.type == PostType.video)
-                              Positioned.fill(
-                                child: ClipRRect(
-                                  borderRadius: BorderRadius.circular(15),
-                                  child: _VideoFramePreview(
-                                      path: _controller.selectedVideoPath!),
-                                ),
-                              ),
-                            Positioned(
-                              top: 8,
-                              right: 8,
-                              child: IconButton(
-                                tooltip: 'Remove all media',
-                                onPressed: _controller.isSubmittingOrUploading
-                                    ? null
-                                    : _controller.clearMedia,
-                                icon: Container(
-                                  padding: const EdgeInsets.all(4),
-                                  decoration: const BoxDecoration(
-                                    color: Colors.black54,
-                                    shape: BoxShape.circle,
-                                  ),
-                                  child: const Icon(Icons.close,
-                                      color: Colors.white, size: 14),
-                                ),
-                              ),
-                            ),
-                            Positioned(
-                              bottom: 8,
-                              left: 8,
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 8, vertical: 4),
-                                decoration: BoxDecoration(
-                                  color: Colors.black54,
-                                  borderRadius: BorderRadius.circular(20),
-                                ),
-                                child: Text(
-                                    _controller.type == PostType.image
-                                        ? '${_controller.selectedImagePaths.length} ఫోటో(లు)'
-                                        : '${_controller.selectedVideoPaths.length} వీడియో(లు)',
-                                    style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.w600)),
-                              ),
-                            ),
-                            if (_controller.type == PostType.video)
-                              const Center(
-                                  child: Icon(Icons.play_circle_fill,
-                                      color: Colors.white, size: 48)),
-                          ],
-                        )
-                      : Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Text(
-                                _controller.type == PostType.image
-                                    ? '🖼️'
-                                    : '🎥',
-                                style: const TextStyle(fontSize: 24)),
-                            const SizedBox(height: 8),
-                            Text(
-                              _controller.type == PostType.image
-                                  ? 'ఫోటో జతచేయడానికి నొక్కండి (కెమెరా లేదా గ్యాలరీ)'
-                                  : 'వీడియో జతచేయడానికి నొక్కండి (కెమెరా లేదా గ్యాలరీ)',
-                              style: const TextStyle(
-                                  color: AppColors.textMuted, fontSize: 12),
-                            ),
-                          ],
-                        ),
-                ),
-              ),
-
-              // Ordered photo/video previews and individual removal.
-              if ((_controller.type == PostType.image
-                      ? _controller.selectedImagePaths.length
-                      : _controller.selectedVideoPaths.length) >
-                  1) ...[
-                const SizedBox(height: 12),
-                Text(
-                  'క్రమం మార్చడానికి పట్టుకొని లాగండి · మొదటిది కవర్',
-                  style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
-                ),
-                const SizedBox(height: 6),
-                SizedBox(
-                  height: 64,
-                  // Upload order follows this strip (long-press and drag).
-                  child: ReorderableListView.builder(
-                    key: ValueKey(_controller.type == PostType.image
-                        ? 'ugc_photo_strip'
-                        : 'ugc_video_strip'),
-                    scrollDirection: Axis.horizontal,
-                    buildDefaultDragHandles: false,
-                    itemCount: _controller.type == PostType.image
-                        ? _controller.selectedImagePaths.length
-                        : _controller.selectedVideoPaths.length,
-                    onReorderItem: (from, to) {
-                      if (_controller.isSubmittingOrUploading) return;
-                      if (_controller.type == PostType.image) {
-                        _controller.moveImage(from, to);
-                      } else {
-                        _controller.moveVideo(from, to);
-                      }
-                    },
-                    itemBuilder: (context, index) {
-                      final isVideo = _controller.type == PostType.video;
-                      final path = isVideo
-                          ? _controller.selectedVideoPaths[index]
-                          : _controller.selectedImagePaths[index];
-                      return ReorderableDelayedDragStartListener(
-                        key: ValueKey(path),
-                        index: index,
-                        enabled: !_controller.isSubmittingOrUploading,
-                        child: Stack(
-                          children: [
-                            Padding(
-                              padding: const EdgeInsets.only(right: 10),
-                              child: ClipRRect(
-                                borderRadius: BorderRadius.circular(8),
-                                child: isVideo
-                                    ? SizedBox(
-                                        width: 64,
-                                        height: 64,
-                                        child: _VideoFramePreview(path: path))
-                                    : Image.file(
-                                        File(path),
-                                        width: 64,
-                                        height: 64,
-                                        fit: BoxFit.cover,
-                                      ),
-                              ),
-                            ),
-                            Positioned(
-                              top: 2,
-                              right: 12,
-                              child: IconButton(
-                                tooltip: 'Remove media ${index + 1}',
-                                onPressed: _controller.isSubmittingOrUploading
-                                    ? null
-                                    : () => isVideo
-                                        ? _controller.removeVideoAt(index)
-                                        : _controller.removeImageAt(index),
-                                icon: Container(
-                                  padding: const EdgeInsets.all(2),
-                                  decoration: const BoxDecoration(
-                                    color: Colors.black87,
-                                    shape: BoxShape.circle,
-                                  ),
-                                  child: const Icon(Icons.close,
-                                      color: Colors.white, size: 12),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ],
-
-              const SizedBox(height: 14),
-              // Story location: GPS coordinates + place names the reporter
-              // can correct.
-              _buildLocationCard(isDark),
-
-              const SizedBox(height: 20),
-              const Text('శీర్షిక',
-                  style: TextStyle(
-                      fontWeight: FontWeight.w700,
-                      fontSize: 12,
-                      letterSpacing: 0.5)),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _titleController,
-                maxLength: 60,
-                enabled: !_controller.isSubmittingOrUploading,
-                style:
-                    const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
-                decoration: InputDecoration(
-                  hintText: 'ఉదా: సూర్యాపేట రోడ్డు మరమ్మతుల సమాచారం',
-                  hintStyle: const TextStyle(
-                      fontSize: 14,
-                      color: AppColors.textMuted,
-                      fontWeight: FontWeight.normal),
-                  filled: true,
-                  fillColor: Theme.of(context).cardColor,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide(
-                        color:
-                            isDark ? Colors.white24 : const Color(0xFFE7E9EE),
-                        width: 1.5),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide(
-                        color:
-                            isDark ? Colors.white24 : const Color(0xFFE7E9EE),
-                        width: 1.5),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide:
-                        const BorderSide(color: AppColors.primary, width: 1.5),
-                  ),
-                ),
-              ),
-
-              const SizedBox(height: 16),
-              const Text('వర్గం',
-                  style: TextStyle(
-                      fontWeight: FontWeight.w700,
-                      fontSize: 12,
-                      letterSpacing: 0.5)),
-              const SizedBox(height: 12),
-              if (_controller.categories.isEmpty)
-                _controller.categoriesLoading
-                    ? const SizedBox(
-                        height: 32,
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(strokeWidth: 2)),
-                        ),
-                      )
-                    : TextButton.icon(
-                        key: const Key('ugc_categories_retry'),
-                        onPressed: _controller.loadCategories,
-                        icon: const Icon(Icons.refresh, size: 16),
-                        label: const Text(
-                            'వర్గాలు లోడ్ కాలేదు — మళ్లీ ప్రయత్నించండి'),
-                      )
-              else
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 10,
-                  children: _controller.categories.map((cat) {
-                    final selected = cat.slug == _controller.category;
-                    return GestureDetector(
-                      key: Key('ugc_category_${cat.slug}'),
-                      onTap: _controller.isSubmittingOrUploading
-                          ? null
-                          : () => _controller.setCategory(cat.slug),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 14, vertical: 8),
-                        decoration: BoxDecoration(
-                          color: selected
-                              ? AppColors.primary
-                              : Theme.of(context).cardColor,
-                          borderRadius: BorderRadius.circular(20),
-                          border: Border.all(
-                              color: selected
-                                  ? AppColors.primary
-                                  : (isDark
-                                      ? Colors.white24
-                                      : const Color(0xFFE7E9EE))),
-                        ),
-                        child: Text(
-                          cat.name.isNotEmpty ? cat.name : cat.slug,
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: selected
-                                ? Colors.white
-                                : (isDark
-                                    ? Colors.white70
-                                    : const Color(0xFF5C6273)),
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    );
-                  }).toList(),
-                ),
-
-              const SizedBox(height: 20),
-              const Text('వివరణ',
-                  style: TextStyle(
-                      fontWeight: FontWeight.w700,
-                      fontSize: 12,
-                      letterSpacing: 0.5)),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _captionController,
-                maxLines: 4,
-                maxLength: 500,
-                enabled: !_controller.isSubmittingOrUploading,
-                style: const TextStyle(fontSize: 13),
-                decoration: InputDecoration(
-                  hintText: 'వార్తకు సంబంధించిన పూర్తి వివరాలను రాయండి...',
-                  hintStyle:
-                      const TextStyle(fontSize: 13, color: AppColors.textMuted),
-                  filled: true,
-                  fillColor: Theme.of(context).cardColor,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide(
-                        color:
-                            isDark ? Colors.white24 : const Color(0xFFE7E9EE),
-                        width: 1.5),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide(
-                        color:
-                            isDark ? Colors.white24 : const Color(0xFFE7E9EE),
-                        width: 1.5),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide:
-                        const BorderSide(color: AppColors.primary, width: 1.5),
-                  ),
-                ),
-              ),
-
-              // News language: decides which readers see the story (feeds
-              // filter by lang). Pre-selected, the reporter can change it.
-              const SizedBox(height: 4),
-              Row(
-                children: [
-                  const Text('వార్త భాష',
-                      style: TextStyle(
-                          fontWeight: FontWeight.w700,
-                          fontSize: 12,
-                          letterSpacing: 0.5)),
-                  const SizedBox(width: 12),
-                  for (final (code, label) in const [
-                    ('te', 'తెలుగు'),
-                    ('en', 'English'),
-                  ]) ...[
-                    ChoiceChip(
-                      key: Key('ugc_language_$code'),
-                      label: Text(label),
-                      selected: _controller.language == code,
-                      onSelected: _controller.isSubmittingOrUploading
-                          ? null
-                          : (_) => _controller.setLanguage(code),
-                      selectedColor: AppColors.primary.withValues(alpha: 0.15),
-                      labelStyle: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: _controller.language == code
-                            ? AppColors.primary
-                            : null,
-                      ),
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    const SizedBox(width: 8),
-                  ],
-                ],
-              ),
-
-              // Progress Bar & State Display
-              if (_controller.isSubmittingOrUploading) ...[
-                const SizedBox(height: 14),
-                Container(
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: AppColors.primary.withValues(alpha: 0.08),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(
-                        color: AppColors.primary.withValues(alpha: 0.3)),
-                  ),
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+          child: Center(
+              child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 680),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text(
-                            _controller.status == UgcUploadStatus.preparing
-                                ? 'మీడియా సిద్ధం చేయబడుతోంది...'
-                                : (_controller.status ==
-                                        UgcUploadStatus.submitting
-                                    ? 'వార్త వివరాలు సమర్పించబడుతున్నాయి...'
-                                    : 'మీడియా అప్‌లోడ్ అవుతోంది (${(_controller.uploadProgress * 100).toInt()}%)...'),
-                            style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                                color: AppColors.primary),
+                      Padding(
+                          padding: const EdgeInsets.fromLTRB(4, 0, 4, 20),
+                          child: Text(
+                              'మీ ప్రాంతంలో జరుగుతున్న విశేషాలను పంచుకోండి',
+                              style: TextStyle(
+                                  fontSize: 14,
+                                  height: 1.6,
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant))),
+                      // Missing Local Files Warning
+                      if (_controller.missingFilesWarning.isNotEmpty) ...[
+                        Container(
+                          margin: const EdgeInsets.only(bottom: 14),
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: Colors.orange.withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: Colors.orange.shade400),
                           ),
-                          if (_controller.status == UgcUploadStatus.uploading)
-                            GestureDetector(
-                              onTap: _controller.cancelUpload,
-                              child: const Text('రద్దు చేయి',
+                          child: const Row(
+                            children: [
+                              Icon(Icons.warning_amber_rounded,
+                                  color: Colors.orange, size: 20),
+                              SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  'జతచేసిన కొన్ని మీడియా ఫైళ్లు మీ పరికరంలో అందుబాటులో లేవు. దయచేసి వాటిని మళ్లీ జతచేయండి.',
                                   style: TextStyle(
-                                      color: Colors.red,
                                       fontSize: 12,
-                                      fontWeight: FontWeight.bold)),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      LinearProgressIndicator(
-                        value: _controller.status == UgcUploadStatus.uploading
-                            ? _controller.uploadProgress
-                            : null,
-                        backgroundColor:
-                            AppColors.primary.withValues(alpha: 0.2),
-                        valueColor: const AlwaysStoppedAnimation<Color>(
-                            AppColors.primary),
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-
-              if (_controller.errorMessage != null) ...[
-                const SizedBox(height: 12),
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: Colors.red.withValues(alpha: 0.08),
-                    borderRadius: BorderRadius.circular(10),
-                    border:
-                        Border.all(color: Colors.red.withValues(alpha: 0.3)),
-                  ),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.error_outline,
-                          color: Colors.red, size: 20),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          _controller.errorMessage!,
-                          style: const TextStyle(
-                              color: Colors.red, fontSize: 12.5),
+                                      color: Colors.orange,
+                                      fontWeight: FontWeight.w500),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-
-              const SizedBox(height: 20),
-              _buildVerifiedMobileRow(),
-              const SizedBox(height: 12),
-              SizedBox(
-                width: double.infinity,
-                height: 52,
-                child: ElevatedButton(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppColors.primary,
-                    foregroundColor: Colors.white,
-                    disabledBackgroundColor:
-                        AppColors.primary.withValues(alpha: 0.4),
-                    disabledForegroundColor: Colors.white,
-                    shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(14)),
-                    elevation: 8,
-                    shadowColor: AppColors.primary.withValues(alpha: 0.4),
-                  ),
-                  onPressed: _checkingVerification ||
-                          _controller.isSubmittingOrUploading ||
-                          _controller.isUploadRestricted ||
-                          _controller.errorKind ==
-                              UgcErrorKind.submissionNotFound
-                      ? null
-                      : _onSubmitPressed,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (_controller.isSubmittingOrUploading) ...[
-                        const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(
-                                color: Colors.white, strokeWidth: 2)),
-                        const SizedBox(width: 10),
                       ],
-                      Flexible(
-                        child: Text(
-                          _submitLabel(),
-                          key: const Key('ugc_submit_label'),
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              fontSize: 14, fontWeight: FontWeight.w700),
-                        ),
-                      ),
+
+                      CreatorSection(
+                          number: '01',
+                          title: 'వార్తా రకం & మీడియా',
+                          subtitle: 'మీ వార్తకు ఫోటోలు లేదా వీడియోలు జోడించండి',
+                          children: [
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: _typeCard(
+                                    icon: Icons.photo_library_outlined,
+                                    label: 'ఫోటో వార్త',
+                                    selected:
+                                        _controller.type == PostType.image,
+                                    onTap: () =>
+                                        _controller.setType(PostType.image),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: _typeCard(
+                                    icon: Icons.videocam_outlined,
+                                    label: 'వీడియో వార్త',
+                                    selected:
+                                        _controller.type == PostType.video,
+                                    onTap: () =>
+                                        _controller.setType(PostType.video),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 16),
+
+                            // Upload Box
+                            GestureDetector(
+                              onTap: _controller.isSubmittingOrUploading
+                                  ? null
+                                  : _showMediaPickerSheet,
+                              child: Container(
+                                height: hasMedia ? 176 : null,
+                                width: double.infinity,
+                                decoration: BoxDecoration(
+                                  color: hasMedia
+                                      ? Colors.black
+                                      : creatorMutedSurface(context),
+                                  borderRadius: BorderRadius.circular(16),
+                                  border: Border.all(
+                                      color: isDark
+                                          ? Colors.white24
+                                          : const Color(0xFFD6D9E0),
+                                      style: BorderStyle.solid,
+                                      width: 1.5),
+                                  image: hasMedia &&
+                                          _controller.type == PostType.image
+                                      ? DecorationImage(
+                                          image: FileImage(File(_controller
+                                              .selectedImagePaths.first)),
+                                          fit: BoxFit.cover,
+                                          colorFilter: ColorFilter.mode(
+                                              Colors.black
+                                                  .withValues(alpha: 0.3),
+                                              BlendMode.darken),
+                                        )
+                                      : null,
+                                ),
+                                child: hasMedia
+                                    ? Stack(
+                                        children: [
+                                          // A real first-frame preview of the chosen video.
+                                          if (_controller.type ==
+                                              PostType.video)
+                                            Positioned.fill(
+                                              child: ClipRRect(
+                                                borderRadius:
+                                                    BorderRadius.circular(15),
+                                                child: _VideoFramePreview(
+                                                    path: _controller
+                                                        .selectedVideoPath!),
+                                              ),
+                                            ),
+                                          Positioned(
+                                            top: 8,
+                                            right: 8,
+                                            child: IconButton(
+                                              tooltip: 'Remove all media',
+                                              onPressed: _controller
+                                                      .isSubmittingOrUploading
+                                                  ? null
+                                                  : _controller.clearMedia,
+                                              icon: Container(
+                                                padding:
+                                                    const EdgeInsets.all(4),
+                                                decoration: const BoxDecoration(
+                                                  color: Colors.black54,
+                                                  shape: BoxShape.circle,
+                                                ),
+                                                child: const Icon(Icons.close,
+                                                    color: Colors.white,
+                                                    size: 14),
+                                              ),
+                                            ),
+                                          ),
+                                          Positioned(
+                                            bottom: 8,
+                                            left: 8,
+                                            child: Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                      horizontal: 8,
+                                                      vertical: 4),
+                                              decoration: BoxDecoration(
+                                                color: Colors.black54,
+                                                borderRadius:
+                                                    BorderRadius.circular(20),
+                                              ),
+                                              child: Text(
+                                                  _controller.type ==
+                                                          PostType.image
+                                                      ? '${_controller.selectedImagePaths.length} ఫోటో(లు)'
+                                                      : '${_controller.selectedVideoPaths.length} వీడియో(లు)',
+                                                  style: const TextStyle(
+                                                      color: Colors.white,
+                                                      fontSize: 10,
+                                                      fontWeight:
+                                                          FontWeight.w600)),
+                                            ),
+                                          ),
+                                          if (_controller.type ==
+                                              PostType.video)
+                                            const Center(
+                                                child: Icon(
+                                                    Icons.play_circle_fill,
+                                                    color: Colors.white,
+                                                    size: 48)),
+                                        ],
+                                      )
+                                    : CreatorUploadPrompt(
+                                        isImage:
+                                            _controller.type == PostType.image),
+                              ),
+                            ),
+
+                            // Ordered photo/video previews and individual removal.
+                            if ((_controller.type == PostType.image
+                                    ? _controller.selectedImagePaths.length
+                                    : _controller.selectedVideoPaths.length) >
+                                1) ...[
+                              const SizedBox(height: 12),
+                              Text(
+                                'క్రమం మార్చడానికి పట్టుకొని లాగండి · మొదటిది కవర్',
+                                style: TextStyle(
+                                    fontSize: 11, color: Colors.grey.shade600),
+                              ),
+                              const SizedBox(height: 6),
+                              SizedBox(
+                                height: 64,
+                                // Upload order follows this strip (long-press and drag).
+                                child: ReorderableListView.builder(
+                                  key: ValueKey(
+                                      _controller.type == PostType.image
+                                          ? 'ugc_photo_strip'
+                                          : 'ugc_video_strip'),
+                                  scrollDirection: Axis.horizontal,
+                                  buildDefaultDragHandles: false,
+                                  itemCount: _controller.type == PostType.image
+                                      ? _controller.selectedImagePaths.length
+                                      : _controller.selectedVideoPaths.length,
+                                  onReorderItem: (from, to) {
+                                    if (_controller.isSubmittingOrUploading) {
+                                      return;
+                                    }
+                                    if (_controller.type == PostType.image) {
+                                      _controller.moveImage(from, to);
+                                    } else {
+                                      _controller.moveVideo(from, to);
+                                    }
+                                  },
+                                  itemBuilder: (context, index) {
+                                    final isVideo =
+                                        _controller.type == PostType.video;
+                                    final path = isVideo
+                                        ? _controller.selectedVideoPaths[index]
+                                        : _controller.selectedImagePaths[index];
+                                    return ReorderableDelayedDragStartListener(
+                                      key: ValueKey(path),
+                                      index: index,
+                                      enabled:
+                                          !_controller.isSubmittingOrUploading,
+                                      child: Stack(
+                                        children: [
+                                          Padding(
+                                            padding: const EdgeInsets.only(
+                                                right: 10),
+                                            child: ClipRRect(
+                                              borderRadius:
+                                                  BorderRadius.circular(8),
+                                              child: isVideo
+                                                  ? SizedBox(
+                                                      width: 64,
+                                                      height: 64,
+                                                      child: _VideoFramePreview(
+                                                          path: path))
+                                                  : Image.file(
+                                                      File(path),
+                                                      width: 64,
+                                                      height: 64,
+                                                      fit: BoxFit.cover,
+                                                    ),
+                                            ),
+                                          ),
+                                          Positioned(
+                                            top: 2,
+                                            right: 12,
+                                            child: IconButton(
+                                              tooltip:
+                                                  'Remove media ${index + 1}',
+                                              onPressed: _controller
+                                                      .isSubmittingOrUploading
+                                                  ? null
+                                                  : () => isVideo
+                                                      ? _controller
+                                                          .removeVideoAt(index)
+                                                      : _controller
+                                                          .removeImageAt(index),
+                                              icon: Container(
+                                                padding:
+                                                    const EdgeInsets.all(2),
+                                                decoration: const BoxDecoration(
+                                                  color: Colors.black87,
+                                                  shape: BoxShape.circle,
+                                                ),
+                                                child: const Icon(Icons.close,
+                                                    color: Colors.white,
+                                                    size: 12),
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ),
+                            ],
+                          ]),
+                      CreatorSection(
+                          number: '02',
+                          title: 'సంఘటన ప్రాంతం',
+                          subtitle: 'వార్త జరిగిన ప్రాంతాన్ని నిర్ధారించండి',
+                          children: [_buildLocationCard(isDark)]),
+                      CreatorSection(
+                          number: '03',
+                          title: 'వార్త వివరాలు',
+                          subtitle: 'శీర్షిక, వర్గం మరియు పూర్తి వివరాలు',
+                          children: [
+                            const Text('శీర్షిక',
+                                style: TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 12,
+                                    letterSpacing: 0.5)),
+                            const SizedBox(height: 10),
+                            TextField(
+                              controller: _titleController,
+                              scrollPadding: const EdgeInsets.all(80),
+                              maxLength: 60,
+                              enabled: !_controller.isSubmittingOrUploading,
+                              style: const TextStyle(
+                                  fontSize: 14, fontWeight: FontWeight.w600),
+                              decoration: creatorInputDecoration(context,
+                                  'ఉదా: సూర్యాపేట రోడ్డు మరమ్మతుల సమాచారం'),
+                            ),
+                            const SizedBox(height: 16),
+                            const Text('వర్గం',
+                                style: TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 12,
+                                    letterSpacing: 0.5)),
+                            const SizedBox(height: 12),
+                            if (_controller.categories.isEmpty)
+                              _controller.categoriesLoading
+                                  ? const SizedBox(
+                                      height: 32,
+                                      child: Align(
+                                        alignment: Alignment.centerLeft,
+                                        child: SizedBox(
+                                            width: 18,
+                                            height: 18,
+                                            child: CircularProgressIndicator(
+                                                strokeWidth: 2)),
+                                      ),
+                                    )
+                                  : TextButton.icon(
+                                      key: const Key('ugc_categories_retry'),
+                                      onPressed: _controller.loadCategories,
+                                      icon: const Icon(Icons.refresh, size: 16),
+                                      label: const Text(
+                                          'వర్గాలు లోడ్ కాలేదు — మళ్లీ ప్రయత్నించండి'),
+                                    )
+                            else
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 10,
+                                children: _controller.categories.map((cat) {
+                                  final selected =
+                                      cat.slug == _controller.category;
+                                  return Semantics(
+                                      selected: selected,
+                                      button: true,
+                                      child: InkWell(
+                                        borderRadius: BorderRadius.circular(16),
+                                        key: Key('ugc_category_${cat.slug}'),
+                                        onTap:
+                                            _controller.isSubmittingOrUploading
+                                                ? null
+                                                : () => _controller
+                                                    .setCategory(cat.slug),
+                                        child: Container(
+                                          constraints: const BoxConstraints(
+                                              minHeight: 48),
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 14, vertical: 12),
+                                          decoration: BoxDecoration(
+                                            color: selected
+                                                ? creatorAccent
+                                                : creatorMutedSurface(context),
+                                            borderRadius:
+                                                BorderRadius.circular(16),
+                                            border: Border.all(
+                                                color: selected
+                                                    ? AppColors.primary
+                                                    : (isDark
+                                                        ? Colors.white24
+                                                        : const Color(
+                                                            0xFFE7E9EE))),
+                                          ),
+                                          child: Text(
+                                            cat.name.isNotEmpty
+                                                ? cat.name
+                                                : cat.slug,
+                                            style: TextStyle(
+                                              fontSize: 13,
+                                              height: 1.5,
+                                              color: selected
+                                                  ? Colors.white
+                                                  : (isDark
+                                                      ? Colors.white70
+                                                      : const Color(
+                                                          0xFF5C6273)),
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ),
+                                      ));
+                                }).toList(),
+                              ),
+                            const SizedBox(height: 20),
+                            const Text('వివరణ',
+                                style: TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 12,
+                                    letterSpacing: 0.5)),
+                            const SizedBox(height: 10),
+                            TextField(
+                              controller: _captionController,
+                              scrollPadding: const EdgeInsets.all(80),
+                              maxLines: 4,
+                              maxLength: 500,
+                              enabled: !_controller.isSubmittingOrUploading,
+                              style: const TextStyle(fontSize: 13),
+                              decoration: creatorInputDecoration(context,
+                                  'వార్తకు సంబంధించిన పూర్తి వివరాలను రాయండి...'),
+                            ),
+                          ]),
+                      CreatorSection(
+                          number: '04',
+                          title: 'భాష & సమర్పణ',
+                          subtitle: 'వివరాలు చూసి సమీక్ష కోసం పంపండి',
+                          children: [
+                            // News language: decides which readers see the story (feeds
+                            // filter by lang). Pre-selected, the reporter can change it.
+                            const SizedBox(height: 4),
+                            const Text('వార్త భాష',
+                                style: TextStyle(
+                                    fontSize: 13, fontWeight: FontWeight.w700)),
+                            const SizedBox(height: 12),
+                            Wrap(spacing: 12, runSpacing: 12, children: [
+                              for (final (code, label) in const [
+                                ('te', 'తెలుగు'),
+                                ('en', 'English')
+                              ])
+                                SizedBox(
+                                    width: 112,
+                                    child: CreatorOption(
+                                        key: Key('ugc_language_$code'),
+                                        label: label,
+                                        selected: _controller.language == code,
+                                        onTap: _controller
+                                                .isSubmittingOrUploading
+                                            ? null
+                                            : () =>
+                                                _controller.setLanguage(code))),
+                            ]),
+
+                            // Progress Bar & State Display
+                            if (_controller.isSubmittingOrUploading) ...[
+                              const SizedBox(height: 14),
+                              Container(
+                                padding: const EdgeInsets.all(14),
+                                decoration: BoxDecoration(
+                                  color:
+                                      AppColors.primary.withValues(alpha: 0.08),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                      color: AppColors.primary
+                                          .withValues(alpha: 0.3)),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        Expanded(
+                                            child: Text(
+                                          _controller.status ==
+                                                  UgcUploadStatus.preparing
+                                              ? 'మీడియా సిద్ధం చేయబడుతోంది...'
+                                              : (_controller.status ==
+                                                      UgcUploadStatus.submitting
+                                                  ? 'వార్త వివరాలు సమర్పించబడుతున్నాయి...'
+                                                  : 'మీడియా అప్‌లోడ్ అవుతోంది (${(_controller.uploadProgress * 100).toInt()}%)...'),
+                                          style: const TextStyle(
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.w600,
+                                              color: AppColors.primary),
+                                        )),
+                                        if (_controller.status ==
+                                            UgcUploadStatus.uploading)
+                                          TextButton(
+                                            onPressed: _controller.cancelUpload,
+                                            child: const Text('రద్దు చేయి',
+                                                style: TextStyle(
+                                                    color: Colors.red,
+                                                    fontSize: 12,
+                                                    fontWeight:
+                                                        FontWeight.bold)),
+                                          ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 8),
+                                    LinearProgressIndicator(
+                                      value: _controller.status ==
+                                              UgcUploadStatus.uploading
+                                          ? _controller.uploadProgress
+                                          : null,
+                                      backgroundColor: AppColors.primary
+                                          .withValues(alpha: 0.2),
+                                      valueColor:
+                                          const AlwaysStoppedAnimation<Color>(
+                                              AppColors.primary),
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+
+                            if (_controller.errorMessage != null) ...[
+                              const SizedBox(height: 12),
+                              Container(
+                                padding: const EdgeInsets.all(12),
+                                decoration: BoxDecoration(
+                                  color: Colors.red.withValues(alpha: 0.08),
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(
+                                      color: Colors.red.withValues(alpha: 0.3)),
+                                ),
+                                child: Row(
+                                  children: [
+                                    const Icon(Icons.error_outline,
+                                        color: Colors.red, size: 20),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        _controller.errorMessage!,
+                                        style: const TextStyle(
+                                            color: Colors.red, fontSize: 12.5),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+
+                            const SizedBox(height: 20),
+                            _buildVerifiedMobileRow(),
+                            const SizedBox(height: 12),
+                            SizedBox(
+                              width: double.infinity,
+                              child: ElevatedButton(
+                                key: const Key('ugc_submit_button'),
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: creatorAccent,
+                                  foregroundColor: Colors.white,
+                                  minimumSize: const Size.fromHeight(56),
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 16, vertical: 16),
+                                  disabledBackgroundColor:
+                                      AppColors.primary.withValues(alpha: 0.4),
+                                  disabledForegroundColor: Colors.white,
+                                  shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(14)),
+                                  elevation: 2,
+                                  shadowColor:
+                                      AppColors.primary.withValues(alpha: 0.4),
+                                ),
+                                onPressed: _checkingVerification ||
+                                        _controller.isSubmittingOrUploading ||
+                                        _controller.isUploadRestricted ||
+                                        _controller.errorKind ==
+                                            UgcErrorKind.submissionNotFound
+                                    ? null
+                                    : _onSubmitPressed,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (_controller
+                                        .isSubmittingOrUploading) ...[
+                                      const SizedBox(
+                                          width: 16,
+                                          height: 16,
+                                          child: CircularProgressIndicator(
+                                              color: Colors.white,
+                                              strokeWidth: 2)),
+                                      const SizedBox(width: 10),
+                                    ],
+                                    Flexible(
+                                      child: Text(
+                                        _submitLabel(),
+                                        key: const Key('ugc_submit_label'),
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(
+                                            fontSize: 14,
+                                            fontWeight: FontWeight.w700),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            if (_controller.errorKind ==
+                                    UgcErrorKind.submissionNotFound &&
+                                !_controller.isSubmittingOrUploading) ...[
+                              const SizedBox(height: 10),
+                              SizedBox(
+                                width: double.infinity,
+                                height: 46,
+                                child: OutlinedButton.icon(
+                                  key: const Key('ugc_start_new_submission'),
+                                  onPressed: _controller.startNewSubmission,
+                                  icon: const Icon(Icons.add_circle_outline,
+                                      size: 18),
+                                  label: const Text('కొత్త సమర్పణగా పంపండి'),
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: AppColors.primary,
+                                    side: const BorderSide(
+                                        color: AppColors.primary),
+                                    shape: RoundedRectangleBorder(
+                                        borderRadius:
+                                            BorderRadius.circular(14)),
+                                  ),
+                                ),
+                              ),
+                            ],
+                            const SizedBox(height: 4),
+                          ]),
                     ],
-                  ),
-                ),
-              ),
-              if (_controller.errorKind == UgcErrorKind.submissionNotFound &&
-                  !_controller.isSubmittingOrUploading) ...[
-                const SizedBox(height: 10),
-                SizedBox(
-                  width: double.infinity,
-                  height: 46,
-                  child: OutlinedButton.icon(
-                    key: const Key('ugc_start_new_submission'),
-                    onPressed: _controller.startNewSubmission,
-                    icon: const Icon(Icons.add_circle_outline, size: 18),
-                    label: const Text('కొత్త సమర్పణగా పంపండి'),
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: AppColors.primary,
-                      side: const BorderSide(color: AppColors.primary),
-                      shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(14)),
-                    ),
-                  ),
-                ),
-              ],
-              const SizedBox(height: 40),
-            ],
-          ),
+                  ))),
         ),
       ),
     );
@@ -1346,17 +1377,18 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
       borderRadius: BorderRadius.circular(14),
       onTap: busy ? null : _editLocation,
       child: Container(
-        padding: const EdgeInsets.fromLTRB(12, 10, 6, 10),
+        padding: const EdgeInsets.fromLTRB(16, 16, 8, 4),
         decoration: BoxDecoration(
-          color: Theme.of(context).cardColor,
+          color: creatorMutedSurface(context),
           border: Border.all(
               color: hasGps
                   ? (isDark ? Colors.white24 : const Color(0xFFE7E9EE))
                   : Colors.orange.withValues(alpha: 0.6)),
           borderRadius: BorderRadius.circular(14),
         ),
-        child: Row(
-          children: [
+        child:
+            Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Icon(hasGps ? Icons.place_rounded : Icons.location_off_outlined,
                 color: hasGps ? AppColors.primary : Colors.orange, size: 22),
             const SizedBox(width: 10),
@@ -1367,8 +1399,6 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
                   Text(
                     label.isNotEmpty ? label : 'ప్రాంతం ఎంచుకోండి',
                     key: const Key('ugc_location_label'),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                         fontSize: 13, fontWeight: FontWeight.w700),
                   ),
@@ -1381,11 +1411,16 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
                             : 'GPS ద్వారా గుర్తించబడింది',
                     style: TextStyle(
                         fontSize: 11,
-                        color: hasGps ? AppColors.textMuted : Colors.orange),
+                        color: hasGps
+                            ? Theme.of(context).colorScheme.onSurfaceVariant
+                            : Colors.orange),
                   ),
                 ],
               ),
             ),
+          ]),
+          const SizedBox(height: 8),
+          Row(mainAxisAlignment: MainAxisAlignment.end, children: [
             if (!hasGps)
               IconButton(
                 key: const Key('ugc_location_detect'),
@@ -1402,8 +1437,8 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
               child: const Text('మార్చు',
                   style: TextStyle(fontWeight: FontWeight.w700)),
             ),
-          ],
-        ),
+          ]),
+        ]),
       ),
     );
   }
@@ -1434,47 +1469,12 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
   }
 
   Widget _typeCard({
-    required String icon,
+    required IconData icon,
     required String label,
     required bool selected,
     required VoidCallback onTap,
-  }) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 14),
-        decoration: BoxDecoration(
-          color: selected
-              ? AppColors.primary.withValues(alpha: 0.1)
-              : Theme.of(context).cardColor,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(
-            color: selected
-                ? AppColors.primary
-                : (isDark ? Colors.white24 : const Color(0xFFE7E9EE)),
-            width: 1.5,
-          ),
-        ),
-        child: Column(
-          children: [
-            Text(icon, style: const TextStyle(fontSize: 18)),
-            const SizedBox(height: 6),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: selected
-                    ? AppColors.primary
-                    : (isDark ? Colors.white70 : const Color(0xFF5C6273)),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+  }) =>
+      CreatorOption(icon: icon, label: label, selected: selected, onTap: onTap);
 
   @override
   void dispose() {

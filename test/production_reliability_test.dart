@@ -6,6 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vaaradhi/core/ads/ad_event_queue.dart';
+import 'package:vaaradhi/core/ads/ad_exposure_tracker.dart';
+import 'ad_experience_test.dart' show offer;
 import 'package:vaaradhi/core/media/media_source.dart';
 import 'package:vaaradhi/core/media/video_playback_controller.dart';
 import 'package:vaaradhi/core/navigation/app_navigator.dart';
@@ -90,7 +92,7 @@ void main() {
   });
 
   group('Release Readiness: Notification Language Contract', () {
-    test('guest notification registration uses current content language',
+    test('guest registration leaves saved language and preferences untouched',
         () async {
       final state = AppState.instance;
       state.deviceId = 'device-123';
@@ -113,14 +115,11 @@ void main() {
       final response = await ApiService.instance.registerGuestDevice();
 
       expect(response, isNotNull);
-      expect(capturedBody?['preferences'], isA<Map>());
-      expect(
-        (capturedBody?['preferences'] as Map)['content_language'],
-        equals('en'),
-      );
+      expect(capturedBody!.containsKey('preferences'), isFalse);
     });
 
-    test('login automatically registers guest device and sends installation_secret',
+    test(
+        'login automatically registers guest device and sends installation_secret',
         () async {
       final state = AppState.instance;
       state.deviceId = 'device-guest-1';
@@ -150,7 +149,8 @@ void main() {
         return ReleaseMockAdapter.jsonResponse({'data': {}}, 200);
       });
 
-      final result = await ApiService.instance.login('admin@example.com', 'pass123');
+      final result =
+          await ApiService.instance.login('admin@example.com', 'pass123');
 
       expect(result['access'], equals('access-token'));
       expect(loginPayloads.length, equals(1));
@@ -174,7 +174,9 @@ void main() {
         if (options.path == '/api/v1/notifications/guest-device/') {
           final body = options.data as Map;
           return ReleaseMockAdapter.jsonResponse({
-            'data': {'installation_secret': 'new-valid-secret-${body['device_id']}'}
+            'data': {
+              'installation_secret': 'new-valid-secret-${body['device_id']}'
+            }
           }, 200);
         }
         if (options.path == '/api/v1/auth/login/') {
@@ -202,7 +204,8 @@ void main() {
         return ReleaseMockAdapter.jsonResponse({'data': {}}, 200);
       });
 
-      final result = await ApiService.instance.login('admin@example.com', 'pass123');
+      final result =
+          await ApiService.instance.login('admin@example.com', 'pass123');
 
       expect(result['access'], equals('new-access-token'));
       expect(loginAttempts, equals(2),
@@ -217,7 +220,7 @@ void main() {
 
     test(
         'credential lost and the backend refuses the known device: '
-        'a fresh installation logs in',
+        'the app keeps the original identity and surfaces the refusal',
         () async {
       final state = AppState.instance;
       state.deviceId = 'device-known-1';
@@ -267,20 +270,17 @@ void main() {
         return ReleaseMockAdapter.jsonResponse({'data': {}}, 200);
       });
 
-      final result =
-          await ApiService.instance.login('reader@example.com', 'pass123');
-
-      expect(result['access'], 'acc');
-      expect(logins, hasLength(1), reason: 'credential obtained before login');
-      final login = logins.single;
-      expect(login['device_id'], isNot('device-known-1'));
-      expect(login['installation_secret'], 'secret-for-${login['device_id']}');
-      expect(login['fcm_token'], 'fcm-new',
-          reason: 'the old token is not accepted under a new device id');
-      expect(registrations.last['fcm_token'], 'fcm-new');
+      await expectLater(
+          ApiService.instance.login('reader@example.com', 'pass123'),
+          throwsA(isA<DioException>()));
+      expect(state.deviceId, 'device-known-1');
+      expect(state.fcmToken, 'fcm-old');
+      expect(logins, hasLength(1));
+      expect(registrations, isNotEmpty);
+      expect(registrations.every((r) => r['device_id'] == 'device-known-1'),
+          isTrue);
     });
   });
-
 
   group('Step 9 Reliability: UGC Upload & Cancellation Propagation (P0-01)',
       () {
@@ -444,7 +444,7 @@ void main() {
   });
 
   group(
-      'Step 9 Reliability: Ad Event Queue Bounded Capacity & Deduplication (P2-01)',
+      'Ad tracking V2 retention and duplicate prevention',
       () {
     setUp(() {
       AdEventQueue.instance.reset();
@@ -454,7 +454,7 @@ void main() {
       AdEventQueue.instance.reset();
     });
 
-    test('AdEventQueue ignores empty adId and enqueues valid events', () {
+    test('legacy events without an exposure cannot enter the queue', () {
       final queue = AdEventQueue.instance;
       queue.enqueue(adId: '', eventType: 'impression', placementZone: 'feed');
       queue.enqueue(
@@ -466,19 +466,37 @@ void main() {
       queue.enqueue(adId: 'ad-100', eventType: 'click', placementZone: 'feed');
       queue.enqueue(
           adId: 'ad-200', eventType: 'impression', placementZone: 'feed');
-      expect(queue.pendingCount, equals(3));
+      expect(queue.pendingCount, isZero);
     });
 
-    test('AdEventQueue enforces maxQueueSize = 50 and drops oldest on overflow',
-        () {
-      final queue = AdEventQueue.instance;
+    test('repeat renders send once and expired exposures are released',
+        () async {
+      final app = AppState.instance;
+      final original = app.deviceId;
+      app.deviceId = 'offline-reliability-test';
+      addTearDown(() => app.deviceId = original);
+      var now = DateTime.now();
+      final sent = <String>[];
+      final dio = Dio(BaseOptions(baseUrl: 'https://fixture.invalid'))
+        ..httpClientAdapter = ReleaseMockAdapter((request) async {
+          sent.add(request.data['exposure_id'] as String);
+          return ReleaseMockAdapter.jsonResponse({
+            'data': {'recorded': true}
+          }, 200);
+        });
+      addTearDown(() => dio.close());
+      final tracker = AdExposureTracker(dio: dio, now: () => now);
+      addTearDown(tracker.dispose);
       for (int i = 0; i < 60; i++) {
-        queue.enqueue(
-            adId: 'ad-$i', eventType: 'impression', placementZone: 'feed');
+        final ad = offer('banner', 'feed');
+        await Future.wait([tracker.rendered(ad), tracker.rendered(ad)]);
+        expect(tracker.acknowledged(ad), isTrue);
       }
-
-      expect(queue.pendingCount, equals(AdEventQueue.maxQueueSize));
-      expect(queue.pendingCount, equals(50));
+      expect(sent, hasLength(60));
+      expect(sent.toSet(), hasLength(60));
+      now = now.add(const Duration(minutes: 10));
+      tracker.prune();
+      expect(tracker.retainedCount, isZero);
     });
   });
 

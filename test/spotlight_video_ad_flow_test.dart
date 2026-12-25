@@ -1,3 +1,7 @@
+import 'ad_experience_test.dart' as fixture;
+import 'package:vaaradhi/state/app_state.dart';
+import 'package:vaaradhi/core/network/dio_client.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -5,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:vaaradhi/core/ads/ad_event_queue.dart';
+import 'package:vaaradhi/core/widgets/arc_flex.dart';
 import 'package:vaaradhi/core/widgets/flip_page_view.dart';
 import 'package:vaaradhi/models/ad_banner.dart';
 import 'package:vaaradhi/spotlight/spotlight_media_coordinator.dart';
@@ -78,7 +83,9 @@ class _FakePlayer extends VideoPlayerPlatform with MockPlatformInterfaceMixin {
       (seeks[playerId] ??= []).add(position);
 
   @override
-  Future<Duration> getPosition(int playerId) async => Duration.zero;
+  Future<Duration> getPosition(int playerId) async => played.contains(playerId)
+      ? const Duration(milliseconds: 200)
+      : Duration.zero;
 
   @override
   Future<void> setMixWithOthers(bool mixWithOthers) async {}
@@ -92,16 +99,8 @@ class _FakePlayer extends VideoPlayerPlatform with MockPlatformInterfaceMixin {
       buildViewWithOptions(VideoViewOptions(playerId: playerId));
 }
 
-final _video = AdBanner.fromJson({
-  'id': '04ca299e',
-  'image_url': '',
-  'video_url': 'https://cdn.test/ad.mp4',
-  'destination_url': 'https://example.com',
-  'ad_type': 'video',
-  'placement_zone': 'feed',
-  'display_frequency': 5,
-  'display_duration_seconds': 20,
-});
+AdBanner get _video => fixture.offer('video', 'feed').copyWith(
+    imageUrl: '', videoUrl: 'https://cdn.test/ad.mp4', durationSeconds: 20);
 
 /// Spotlight in miniature: the same pager, current-page notifier, media
 /// stop and ad preloading as SpotlightScreen._handlePageChanged.
@@ -141,9 +140,12 @@ class _MiniSpotlightState extends State<_MiniSpotlight> {
 
   @override
   Widget build(BuildContext context) => FlipPageView(
+        arcFlex: ArcFlex.enabled,
         controller: controller,
         itemCount: widget.pages.length,
-        onPageChanged: _changed,
+        onPageChanged: (i) {
+          if (current.value != i) _changed(i);
+        },
         itemBuilder: (context, index) => ValueListenableBuilder<int>(
           valueListenable: current,
           builder: (context, page, _) {
@@ -169,6 +171,11 @@ class _MiniSpotlightState extends State<_MiniSpotlight> {
 void main() {
   late _FakePlayer player;
   setUp(() {
+    AppState.instance.deviceId = 'isolated-ad-test';
+    SharedPreferences.setMockInitialValues({});
+    final previous = ApiClient.instance.dio.httpClientAdapter;
+    ApiClient.instance.dio.httpClientAdapter = fixture.TraceApi();
+    addTearDown(() => ApiClient.instance.dio.httpClientAdapter = previous);
     player = _FakePlayer();
     VideoPlayerPlatform.instance = player;
     VisibilityDetectorController.instance.updateInterval = Duration.zero;
@@ -194,6 +201,21 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
 
     await swipeUp(tester); // story 1
+    if (ArcFlex.enabled) {
+      final drag = await tester.startGesture(const Offset(170, 710));
+      await drag.moveBy(const Offset(0, -30));
+      await tester.pump();
+      await drag.moveBy(const Offset(0, -520));
+      await tester.pump(const Duration(seconds: 2));
+      expect(player.played, isEmpty);
+      await drag.moveBy(const Offset(0, 510));
+      await tester.pump(const Duration(milliseconds: 180));
+      await drag.up();
+      for (var i = 0; i < 15; i++) {
+        await tester.pump(const Duration(milliseconds: 60));
+      }
+      expect(player.played, isEmpty);
+    }
     await swipeUp(tester); // the ad
 
     expect(find.byKey(const Key('video_ad_full_screen')), findsOneWidget);

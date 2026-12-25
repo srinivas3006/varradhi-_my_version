@@ -12,12 +12,27 @@ class NetworkLoggerInterceptor extends Interceptor {
     'new_password_confirm',
     'current_password',
     'token',
+    'fcm_token',
     'access',
     'refresh',
     'otp',
     'secret',
     'installation_secret',
+    'receipt_token',
+    'installation_id',
+    'referrer',
     'authorization',
+    'device_id',
+    'session_id',
+    'exposure_id',
+    'state',
+    'district',
+    'subdistrict',
+    'village',
+    'city',
+    'latitude',
+    'longitude',
+    'area_id',
   };
 
   @override
@@ -51,18 +66,24 @@ class NetworkLoggerInterceptor extends Interceptor {
       return handler.next(response);
     }
 
-    final startTime = response.requestOptions.extra['request_start_time'] as int?;
-    final durationMs = startTime != null ? DateTime.now().millisecondsSinceEpoch - startTime : null;
+    final startTime =
+        response.requestOptions.extra['request_start_time'] as int?;
+    final durationMs = startTime != null
+        ? DateTime.now().millisecondsSinceEpoch - startTime
+        : null;
     final statusCode = response.statusCode;
     final requestId = response.headers.value('x-request-id') ??
         response.headers.value('request-id');
 
     final size = response.data?.toString().length ?? 0;
-    final durationStr = durationMs != null ? '${durationMs}ms' : 'unknown duration';
+    final durationStr =
+        durationMs != null ? '${durationMs}ms' : 'unknown duration';
 
     final buffer = StringBuffer();
-    buffer.write('✅ [RESP] ${response.requestOptions.method.toUpperCase()} ${response.requestOptions.path}');
-    buffer.write(' -> Status: $statusCode | Duration: $durationStr | Size: ~${size}B');
+    buffer.write(
+        '✅ [RESP] ${response.requestOptions.method.toUpperCase()} ${response.requestOptions.path}');
+    buffer.write(
+        ' -> Status: $statusCode | Duration: $durationStr | Size: ~${size}B');
     if (requestId != null) {
       buffer.write(' | ReqId: $requestId');
     }
@@ -78,9 +99,12 @@ class NetworkLoggerInterceptor extends Interceptor {
     }
 
     final startTime = err.requestOptions.extra['request_start_time'] as int?;
-    final durationMs = startTime != null ? DateTime.now().millisecondsSinceEpoch - startTime : null;
+    final durationMs = startTime != null
+        ? DateTime.now().millisecondsSinceEpoch - startTime
+        : null;
     final statusCode = err.response?.statusCode;
-    final durationStr = durationMs != null ? '${durationMs}ms' : 'unknown duration';
+    final durationStr =
+        durationMs != null ? '${durationMs}ms' : 'unknown duration';
 
     debugPrint(
       '❌ [ERR] ${err.requestOptions.method.toUpperCase()} ${err.requestOptions.path} '

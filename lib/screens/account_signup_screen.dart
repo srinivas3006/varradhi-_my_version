@@ -1,3 +1,6 @@
+import '../services/location_confirmation_service.dart';
+import 'dart:async';
+import '../services/notification_service.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:dio/dio.dart';
@@ -103,7 +106,8 @@ class _AccountSignupScreenState extends State<AccountSignupScreen> {
         'device_id': AppState.instance.deviceId,
         'device_name': 'Mobile Device',
         'device_type': ApiService.deviceType,
-        if (AppState.instance.fcmToken != null)
+        if (AppState.instance.pushNotificationsEnabled &&
+            (AppState.instance.fcmToken ?? '').isNotEmpty)
           'fcm_token': AppState.instance.fcmToken,
         if (AppState.instance.installationSecret != null &&
             AppState.instance.installationSecret!.isNotEmpty)
@@ -114,37 +118,29 @@ class _AccountSignupScreenState extends State<AccountSignupScreen> {
       final token = data['access'] ?? data['token'];
       if (token == null) throw Exception('No access token returned');
       {
-        await AppState.instance.setAuthToken(
-          token,
-          refresh: data['refresh'] as String?,
-        );
         final sessionId = data['session_id']?.toString() ??
             data['session']?['id']?.toString();
-        if (sessionId != null && sessionId.isNotEmpty) {
-          await AppState.instance.setSessionId(sessionId);
-        }
+        await AppState.instance.setAuthToken(token,
+            refresh: data['refresh'] as String?, session: sessionId);
         final secret = data['installation_secret']?.toString();
         if (secret != null && secret.isNotEmpty) {
           await AppState.instance.setInstallationSecret(secret);
         }
 
         final user = data['user'] as Map<String, dynamic>?;
+        AppState.instance.userId = user?['id']?.toString();
         AppState.instance.accountLogin(
           username: user?['full_name'] ?? user?['email'] ?? name,
         );
+        unawaited(NotificationService.instance
+            .recoverPush(requiredByServer: data['push_sync_required'] == true));
         await AppState.instance.refreshRolesFromServer();
 
         try {
-          // Handoff device token to registered user (Backend Flow 2)
-          if (AppState.instance.fcmToken != null) {
-            await ApiService.instance.handoffDeviceToken(
-              sessionId: sessionId,
-              fcmToken: AppState.instance.fcmToken,
-              installationSecret: AppState.instance.installationSecret,
-            );
+          await ApiService.instance.restoreHomeLocation();
+          if (mounted && AppState.instance.isLoggedIn) {
+            await LocationConfirmationService.offer(context);
           }
-
-          await ApiService.instance.syncUserLocation();
         } catch (_) {
           // Account creation has succeeded; optional device sync must not
           // invite the reader to submit the registration a second time.

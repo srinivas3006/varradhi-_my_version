@@ -124,12 +124,11 @@ void main() {
     state.installationSecret = 'secret';
     await ApiService.instance.registerGuestDevice(fcmToken: 'token');
     final call = tokenCalls().single;
-    final preferences = (call.data as Map)['preferences'] as Map;
-    expect(preferences['enabled'], isTrue);
+    expect((call.data as Map).containsKey('preferences'), isFalse);
     expect(drops, 0);
-    // The backend's defaults decide the limits.
-    expect(preferences.containsKey('max_per_hour'), isFalse);
-    expect(preferences.containsKey('max_per_day'), isFalse);
+    await ApiService.instance
+        .registerGuestDevice(fcmToken: 'token', changePreference: true);
+    expect(tokenCalls().last.data['preferences'], {'enabled': true});
   });
 
   test('saving settings does not send delivery limits', () {

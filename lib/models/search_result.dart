@@ -1,4 +1,34 @@
 import 'news_article.dart';
+import 'unified_feed_item.dart';
+
+/// A temporary search scope, independent of the reader's saved feed place.
+class SearchPlace {
+  const SearchPlace._(this.type, this.name, this.telugu, this.fields);
+  final String type, name, telugu;
+  final Map<String, String> fields;
+  String label(bool te) => te && telugu.isNotEmpty ? telugu : name;
+
+  static List<SearchPlace> parse(dynamic raw) {
+    if (raw is! List) return const [];
+    final places = <String, SearchPlace>{};
+    for (final row in raw.whereType<Map>()) {
+      String value(String key) => row[key]?.toString().trim() ?? '';
+      final type = value('type') == 'mandal' ? 'subdistrict' : value('type');
+      const levels = ['state', 'district', 'subdistrict', 'village'];
+      final depth = levels.indexOf(type);
+      final name = value('name_en');
+      if (depth < 0 || name.isEmpty) continue;
+      final fields = <String, String>{
+        for (final parent in levels.take(depth))
+          if (value(parent).isNotEmpty) parent: value(parent),
+        type: name,
+      };
+      places[fields.toString()] =
+          SearchPlace._(type, name, value('name_te'), Map.unmodifiable(fields));
+    }
+    return places.values.toList();
+  }
+}
 
 /// Why a search failed, for the message the screen shows (search handover).
 enum SearchErrorKind {
@@ -18,7 +48,7 @@ enum SearchErrorKind {
 /// `GET /api/v1/search/` response.
 ///
 /// `results` is the main article list, the one `pagination` describes;
-/// `sections` holds one list per content type and is not paged. Everything
+/// Reporter news uses its own cursor in `ugc_pagination`. Everything
 /// stays in the backend's order. [hasSections] is false on an older backend,
 /// and the screen then shows [results] alone.
 class SearchResult {
@@ -36,6 +66,12 @@ class SearchResult {
     this.page = 1,
     this.totalResults = 0,
     this.hasNext = false,
+    this.ugcPage = 1,
+    this.ugcTotal = 0,
+    this.hasMoreUgc = false,
+    this.locations = const [],
+    this.related = const [],
+    this.filters = const {},
   });
 
   /// The backend answers 400 to anything shorter, so it is never sent.
@@ -65,6 +101,15 @@ class SearchResult {
 
   /// More of [results] can be loaded (`pagination.has_next`).
   final bool hasNext;
+  final int ugcPage, ugcTotal;
+  final bool hasMoreUgc;
+  final List<SearchPlace> locations, related;
+  // Snapshot of the original query filters for both independent lists.
+  final Map<String, String> filters;
+  List<NewsArticle> get reporters => section('ugc')
+      .map((row) =>
+          UnifiedFeedItem.fromJson({...row, 'type': 'ugc'}).toArticle())
+      .toList();
 
   /// Direct matches across every section, recommendations not included.
   final int universalResultCount;
@@ -83,24 +128,43 @@ class SearchResult {
       : section('articles').map(NewsArticle.fromJson).toList();
 
   /// This result with the next page of articles added after what is loaded.
-  /// `sections` stay as they are: only the main list is paged.
-  SearchResult appendPage(SearchResult next) {
-    final ids = {for (final a in results) a.id};
-    final added =
-        next.results.where((a) => a.id.isEmpty || ids.add(a.id)).toList();
+  SearchResult appendPage(SearchResult next, {bool ugc = false}) {
+    final ids = {for (final a in articles) a.id};
+    final added = ugc
+        ? const <NewsArticle>[]
+        : next.articles.where((a) => a.id.isEmpty || ids.add(a.id)).toList();
+    final reports = section('ugc');
+    final seen = {for (final r in reports) r['id']?.toString()};
+    final more = ugc
+        ? next
+            .section('ugc')
+            .where((r) => r['id'] == null || seen.add(r['id'].toString()))
+            .toList()
+        : const <Map<String, dynamic>>[];
+
     return SearchResult(
-      results: [...results, ...added],
+      results: ugc ? results : [...articles, ...added],
+      filters: filters, locations: locations, related: related,
+      ugcPage: ugc ? next.ugcPage : ugcPage,
+      ugcTotal: ugc && next.ugcTotal > 0 ? next.ugcTotal : ugcTotal,
+      hasMoreUgc: ugc ? next.hasMoreUgc && next.ugcPage > ugcPage : hasMoreUgc,
       suggestions: suggestions,
       cacheTtlSeconds: cacheTtlSeconds,
-      sections: sections,
+      sections: ugc
+          ? {
+              ...sections,
+              'ugc': [...reports, ...more]
+            }
+          : sections,
       hasSections: hasSections,
       resultCount: resultCount,
       universalResultCount: universalResultCount,
       sectionKeys: sectionKeys,
-      page: next.page,
-      totalResults: next.totalResults > 0 ? next.totalResults : totalResults,
+      page: ugc ? page : next.page,
+      totalResults:
+          !ugc && next.totalResults > 0 ? next.totalResults : totalResults,
       // A page with nothing new must not keep asking for more.
-      hasNext: next.hasNext && added.isNotEmpty,
+      hasNext: ugc ? hasNext : next.hasNext && added.isNotEmpty,
     );
   }
 
@@ -131,18 +195,16 @@ class SearchResult {
 
   /// No direct matches (recommendations do not count).
   bool get noDirectResults =>
-      articles.isEmpty &&
-      (!hasSections ||
-          (universalResultCount == 0 &&
-              orderedSections.every((k) => k == 'recommendations')));
-
-  /// Nothing at all to show: no matches, recommendations or suggestions.
-  bool get isEmpty =>
+      articles.isEmpty && orderedSections.every((k) => k == 'recommendations');
+  bool get showEmpty =>
       noDirectResults &&
-      section('recommendations').isEmpty &&
+      locations.isEmpty &&
+      related.isEmpty &&
       suggestions.isEmpty;
+  bool get isEmpty => showEmpty && section('recommendations').isEmpty;
 
-  static SearchResult parse(dynamic body) {
+  static SearchResult parse(dynamic body,
+      {Map<String, String> filters = const {}}) {
     dynamic data = body is Map ? (body['data'] ?? body) : body;
 
     List<NewsArticle> results = const [];
@@ -226,7 +288,16 @@ class SearchResult {
       universal = resultCount;
     }
 
+    final ugc = data is Map ? data['ugc_pagination'] : null;
     return SearchResult(
+      filters: Map.unmodifiable(filters),
+      locations:
+          SearchPlace.parse(data is Map ? data['location_suggestions'] : null),
+      related:
+          SearchPlace.parse(data is Map ? data['related_locations'] : null),
+      ugcPage: ugc is Map ? asInt(ugc['page'] ?? 1) : 1,
+      ugcTotal: ugc is Map ? asInt(ugc['total_results']) : 0,
+      hasMoreUgc: ugc is Map && ugc['has_next'] == true,
       results: results,
       suggestions: suggestions,
       cacheTtlSeconds: ttl,

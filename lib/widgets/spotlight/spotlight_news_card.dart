@@ -11,6 +11,7 @@ import '../../services/tts_service.dart';
 import '../../screens/news_detail_screen.dart';
 import '../../models/news_article.dart';
 import '../../state/app_state.dart';
+import '../clickable_news_text.dart';
 import '../../utils/share_service.dart';
 import '../../services/analytics_queue.dart';
 import '../../services/content_analytics.dart';
@@ -25,11 +26,17 @@ import '../smart_fit_image.dart';
 import '../../spotlight/spotlight_media_coordinator.dart';
 import 'story_options_sheet.dart';
 import '../../services/content_engagement_service.dart';
+import '../../services/api_service.dart';
 
 class SpotlightNewsCard extends StatefulWidget {
   final NewsArticle article;
+
+  /// Top Stories is a feed preview, including for citizen posts.
+  final bool hydrateUgc;
+  final String? discoveryLabel;
   final VoidCallback onTap;
   final VoidCallback onShare;
+  final VoidCallback? onSharePrepared;
   final VoidCallback onClose;
 
   // Parallax properties
@@ -135,8 +142,11 @@ class SpotlightNewsCard extends StatefulWidget {
   const SpotlightNewsCard({
     super.key,
     required this.article,
+    this.hydrateUgc = false,
+    this.discoveryLabel,
     required this.onTap,
     required this.onShare,
+    this.onSharePrepared,
     required this.onClose,
     this.pageIndex = 0,
     this.pageCount = 0,
@@ -204,11 +214,22 @@ class _SpotlightNewsCardState extends State<SpotlightNewsCard> {
     _scheduleImpression();
     _sharePrep?.cancel();
     if (!widget.isCurrent || _inWidgetTest) return;
-    // Soon after the story settles, so the image is ready before a tap.
-    _sharePrep = Timer(const Duration(milliseconds: 150), () {
-      if (mounted && widget.isCurrent) {
-        ShareService.prepareShare(widget.article);
+    final article = widget.article;
+    bool current() =>
+        mounted && widget.isCurrent && identical(article, widget.article);
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!current()) return;
+      await ShareService.prepareShare(widget.article);
+      if (!current() ||
+          widget.onSharePrepared == null ||
+          !ShareService.isShareReady(article)) {
+        return;
       }
+      // Let the current image and ad settle. Rapid swipes skip lookahead.
+      _sharePrep?.cancel();
+      _sharePrep = Timer(const Duration(milliseconds: 350), () {
+        if (current()) widget.onSharePrepared?.call();
+      });
     });
   }
 
@@ -366,7 +387,8 @@ class _SpotlightNewsCardState extends State<SpotlightNewsCard> {
     // Fetch full article detail by slug. The detail API takes the slug only
     // — /articles/{id}/ is a 404 — so an item without one keeps its feed copy.
     final slugToFetch = widget.article.slug;
-    if (!widget.article.isUgc && slugToFetch.isNotEmpty) {
+    if ((!widget.article.isUgc || widget.hydrateUgc) &&
+        slugToFetch.isNotEmpty) {
       _loadDetail(slugToFetch);
     }
     _scheduleSharePrep();
@@ -387,7 +409,7 @@ class _SpotlightNewsCardState extends State<SpotlightNewsCard> {
       _isLoadingDetail = false;
       _detailError = null;
       final slug = widget.article.slug;
-      if (!widget.article.isUgc && slug.isNotEmpty) {
+      if ((!widget.article.isUgc || widget.hydrateUgc) && slug.isNotEmpty) {
         _loadDetail(slug);
       }
       _scheduleSharePrep();
@@ -442,6 +464,10 @@ class _SpotlightNewsCardState extends State<SpotlightNewsCard> {
   /// story re-fitted the text a frame later — the "already loaded, then
   /// reloads" blink while swiping. A stale copy is refreshed quietly.
   void _loadDetail(String slug) {
+    if (widget.article.isUgc) {
+      if (widget.hydrateUgc) _fetchArticleDetail(widget.article.id);
+      return;
+    }
     final repo = NewsArticleRepository.instance;
     final cached = repo.peekDetail(slug);
     if (cached != null) _detailArticle = cached;
@@ -449,7 +475,7 @@ class _SpotlightNewsCardState extends State<SpotlightNewsCard> {
   }
 
   Future<void> _fetchArticleDetail(String slug) async {
-    if (widget.article.isUgc) return;
+    if (widget.article.isUgc && !widget.hydrateUgc) return;
     final generation = ++_detailGeneration;
 
     // A copy already on screen stays; the spinner is only for a card with
@@ -463,7 +489,9 @@ class _SpotlightNewsCardState extends State<SpotlightNewsCard> {
 
     try {
       debugPrint('Spotlight: fetching detail for slug: $slug');
-      final full = await NewsArticleRepository.instance.getDetail(slug);
+      final full = widget.article.isUgc
+          ? await ApiService.instance.getUgcDetail(widget.article.id)
+          : await NewsArticleRepository.instance.getDetail(slug);
       debugPrint(
           'Spotlight: detail fetched for $slug. Content length: ${full.body.length}');
       if (mounted && generation == _detailGeneration) {
@@ -788,6 +816,17 @@ class _SpotlightNewsCardState extends State<SpotlightNewsCard> {
                       children: [
                         const SizedBox(height: 10),
 
+                        if (widget.discoveryLabel != null)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 4),
+                            child: Text(widget.discoveryLabel!,
+                                key: const Key('top_story_label'),
+                                style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: AppColors.primary)),
+                          ),
+
                         // Headline — directly under the image. Bold, with
                         // generous leading for the height of Telugu clusters
                         // (vowel signs above, ottulu below).
@@ -982,14 +1021,10 @@ class _SpotlightNewsCardState extends State<SpotlightNewsCard> {
                                         CrossAxisAlignment.start,
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
-                                      Text.rich(
+                                      ClickableNewsText(
                                         bodySpan,
                                         maxLines: dynamicMaxLines,
                                         overflow: TextOverflow.ellipsis,
-                                        // Justified Telugu opened wide gaps
-                                        // between words; start-aligned reads
-                                        // evenly.
-                                        textAlign: TextAlign.start,
                                         // Mandali's built-in ascent is far
                                         // taller than the line; not applying
                                         // height to the first line kept all of
@@ -1248,276 +1283,267 @@ class _SpotlightNewsCardState extends State<SpotlightNewsCard> {
                             child: _ActionStrip(
                               gutter: _bodyGutter,
                               leading: [
-                                  // Like
-                                  AnimatedBuilder(
-                                    animation: AppState.instance,
-                                    builder: (context, _) {
-                                      final targetId = article.id.isNotEmpty
-                                          ? article.id
-                                          : article.slug;
-                                      final isLiked = article.isLiked ||
-                                          AppState.instance.isLiked(targetId) ||
-                                          (article.id.isNotEmpty &&
-                                              AppState.instance
-                                                  .isLiked(article.id));
-                                      final isDisliked = article.isDisliked ||
-                                          AppState.instance
-                                              .isDisliked(targetId) ||
-                                          (article.id.isNotEmpty &&
-                                              AppState.instance
-                                                  .isDisliked(article.id));
-                                      return _buildActionIcon(
-                                        action: NewsAction.like,
-                                        isActive: isLiked,
-                                        guardWhileBusy: true,
-                                        icon: isLiked
-                                            ? Icons.thumb_up_rounded
-                                            : Icons.thumb_up_alt_outlined,
-                                        color: isLiked
-                                            ? AppColors.primary
-                                            : (isDark
-                                                ? AppColors.readingMetaDark
-                                                : const Color(0xFF6B7280)),
-                                        label: _formatCount(article.likes),
-                                        onTap: () async {
-                                          final messenger =
-                                              ScaffoldMessenger.of(context);
-                                          HapticFeedback.lightImpact();
-                                          final wasLiked = isLiked;
-                                          final wasDisliked = isDisliked;
-                                          final nextReaction =
-                                              wasLiked ? 'none' : 'like';
+                                // Like
+                                AnimatedBuilder(
+                                  animation: AppState.instance,
+                                  builder: (context, _) {
+                                    final targetId = article.id.isNotEmpty
+                                        ? article.id
+                                        : article.slug;
+                                    final isLiked = article.isLiked ||
+                                        AppState.instance.isLiked(targetId) ||
+                                        (article.id.isNotEmpty &&
+                                            AppState.instance
+                                                .isLiked(article.id));
+                                    final isDisliked = article.isDisliked ||
+                                        AppState.instance
+                                            .isDisliked(targetId) ||
+                                        (article.id.isNotEmpty &&
+                                            AppState.instance
+                                                .isDisliked(article.id));
+                                    return _buildActionIcon(
+                                      action: NewsAction.like,
+                                      isActive: isLiked,
+                                      guardWhileBusy: true,
+                                      icon: isLiked
+                                          ? Icons.thumb_up_rounded
+                                          : Icons.thumb_up_alt_outlined,
+                                      color: isLiked
+                                          ? AppColors.primary
+                                          : (isDark
+                                              ? AppColors.readingMetaDark
+                                              : const Color(0xFF6B7280)),
+                                      label: _formatCount(article.likes),
+                                      onTap: () async {
+                                        final messenger =
+                                            ScaffoldMessenger.of(context);
+                                        HapticFeedback.lightImpact();
+                                        final wasLiked = isLiked;
+                                        final wasDisliked = isDisliked;
+                                        final nextReaction =
+                                            wasLiked ? 'none' : 'like';
 
-                                          // 1. Optimistic local update
-                                          AppState.instance.setReaction(
-                                              targetId, nextReaction);
-                                          final prevLikes = article.likes;
-                                          final prevDislikes = article.dislikes;
-                                          setState(() {
-                                            article.isLiked =
-                                                (nextReaction == 'like');
-                                            if (nextReaction == 'like') {
-                                              article.likes = wasLiked
-                                                  ? prevLikes
-                                                  : prevLikes + 1;
-                                              if (wasDisliked) {
-                                                article.isDisliked = false;
-                                                article.dislikes =
-                                                    prevDislikes > 0
-                                                        ? prevDislikes - 1
-                                                        : 0;
-                                              }
-                                            } else {
-                                              article.likes = prevLikes > 0
-                                                  ? prevLikes - 1
-                                                  : 0;
-                                            }
-                                          });
-
-                                          // 2. Sync to backend (guest or authenticated)
-                                          try {
-                                            // Same call for desk and citizen stories.
-                                            final res =
-                                                await ContentEngagementService
-                                                    .instance
-                                                    .react(
-                                                        article, nextReaction);
-                                            if (mounted) {
-                                              setState(() {
-                                                final l = res['like_count'] ??
-                                                    res['likes_count'] ??
-                                                    res['likes'];
-                                                if (l != null) {
-                                                  article.likes =
-                                                      (l as num).toInt();
-                                                }
-                                                final d =
-                                                    res['dislike_count'] ??
-                                                        res['dislikes_count'] ??
-                                                        res['dislikes'];
-                                                if (d != null) {
-                                                  article.dislikes =
-                                                      (d as num).toInt();
-                                                }
-                                              });
-                                            }
-                                          } catch (e) {
-                                            debugPrint(
-                                                '[SpotlightNewsCard] Like sync failed: $e');
-                                            if (mounted) {
-                                              AppState.instance.setReaction(
-                                                  targetId,
-                                                  wasLiked
-                                                      ? 'like'
-                                                      : (wasDisliked
-                                                          ? 'dislike'
-                                                          : 'none'));
-                                              setState(() {
-                                                article.isLiked = wasLiked;
-                                                article.likes = prevLikes;
-                                                article.isDisliked =
-                                                    wasDisliked;
-                                                article.dislikes = prevDislikes;
-                                              });
-                                              messenger.removeCurrentSnackBar();
-                                              messenger.showSnackBar(
-                                                SnackBar(
-                                                  content: Text(AppState
-                                                              .instance
-                                                              .language ==
-                                                          'Telugu'
-                                                      ? 'స్పందనను నమోదు చేయలేకపోయాము. మళ్లీ ప్రయత్నించండి.'
-                                                      : 'Could not sync reaction. Please try again.'),
-                                                  duration: const Duration(
-                                                      seconds: 2),
-                                                  behavior:
-                                                      SnackBarBehavior.floating,
-                                                ),
-                                              );
-                                            }
-                                          }
-                                        },
-                                      );
-                                    },
-                                  ),
-                                  // Dislike
-                                  AnimatedBuilder(
-                                    animation: AppState.instance,
-                                    builder: (context, _) {
-                                      final targetId = article.id.isNotEmpty
-                                          ? article.id
-                                          : article.slug;
-                                      final isDisliked = article.isDisliked ||
-                                          AppState.instance
-                                              .isDisliked(targetId) ||
-                                          (article.id.isNotEmpty &&
-                                              AppState.instance
-                                                  .isDisliked(article.id));
-                                      final isLiked = article.isLiked ||
-                                          AppState.instance.isLiked(targetId) ||
-                                          (article.id.isNotEmpty &&
-                                              AppState.instance
-                                                  .isLiked(article.id));
-                                      return _buildActionIcon(
-                                        action: NewsAction.dislike,
-                                        isActive: isDisliked,
-                                        guardWhileBusy: true,
-                                        icon: isDisliked
-                                            ? Icons.thumb_down_rounded
-                                            : Icons.thumb_down_alt_outlined,
-                                        color: isDisliked
-                                            ? Colors.redAccent
-                                            : (isDark
-                                                ? AppColors.readingMetaDark
-                                                : const Color(0xFF6B7280)),
-                                        label: _formatCount(article.dislikes),
-                                        onTap: () async {
-                                          final messenger =
-                                              ScaffoldMessenger.of(context);
-                                          HapticFeedback.lightImpact();
-                                          final wasDisliked = isDisliked;
-                                          final wasLiked = isLiked;
-                                          final nextReaction =
-                                              wasDisliked ? 'none' : 'dislike';
-
-                                          // 1. Optimistic local update
-                                          AppState.instance.setReaction(
-                                              targetId, nextReaction);
-                                          final prevLikes = article.likes;
-                                          final prevDislikes = article.dislikes;
-                                          setState(() {
-                                            article.isDisliked =
-                                                (nextReaction == 'dislike');
-                                            if (nextReaction == 'dislike') {
-                                              article.dislikes = wasDisliked
-                                                  ? prevDislikes
-                                                  : prevDislikes + 1;
-                                              if (wasLiked) {
-                                                article.isLiked = false;
-                                                article.likes = prevLikes > 0
-                                                    ? prevLikes - 1
-                                                    : 0;
-                                              }
-                                            } else {
+                                        // 1. Optimistic local update
+                                        AppState.instance.setReaction(
+                                            targetId, nextReaction);
+                                        final prevLikes = article.likes;
+                                        final prevDislikes = article.dislikes;
+                                        setState(() {
+                                          article.isLiked =
+                                              (nextReaction == 'like');
+                                          if (nextReaction == 'like') {
+                                            article.likes = wasLiked
+                                                ? prevLikes
+                                                : prevLikes + 1;
+                                            if (wasDisliked) {
+                                              article.isDisliked = false;
                                               article.dislikes =
                                                   prevDislikes > 0
                                                       ? prevDislikes - 1
                                                       : 0;
                                             }
-                                          });
-
-                                          // 2. Sync to backend (guest or authenticated)
-                                          try {
-                                            // Same call for desk and citizen stories.
-                                            final res =
-                                                await ContentEngagementService
-                                                    .instance
-                                                    .react(
-                                                        article, nextReaction);
-                                            if (mounted) {
-                                              setState(() {
-                                                final l = res['like_count'] ??
-                                                    res['likes_count'] ??
-                                                    res['likes'];
-                                                if (l != null) {
-                                                  article.likes =
-                                                      (l as num).toInt();
-                                                }
-                                                final d =
-                                                    res['dislike_count'] ??
-                                                        res['dislikes_count'] ??
-                                                        res['dislikes'];
-                                                if (d != null) {
-                                                  article.dislikes =
-                                                      (d as num).toInt();
-                                                }
-                                              });
-                                            }
-                                          } catch (e) {
-                                            debugPrint(
-                                                '[SpotlightNewsCard] Dislike sync failed: $e');
-                                            if (mounted) {
-                                              AppState.instance.setReaction(
-                                                  targetId,
-                                                  wasDisliked
-                                                      ? 'dislike'
-                                                      : (wasLiked
-                                                          ? 'like'
-                                                          : 'none'));
-                                              setState(() {
-                                                article.isDisliked =
-                                                    wasDisliked;
-                                                article.dislikes = prevDislikes;
-                                                article.isLiked = wasLiked;
-                                                article.likes = prevLikes;
-                                              });
-                                              messenger.removeCurrentSnackBar();
-                                              messenger.showSnackBar(
-                                                SnackBar(
-                                                  content: Text(AppState
-                                                              .instance
-                                                              .language ==
-                                                          'Telugu'
-                                                      ? 'స్పందనను నమోదు చేయలేకపోయాము. మళ్లీ ప్రయత్నించండి.'
-                                                      : 'Could not sync reaction. Please try again.'),
-                                                  duration: const Duration(
-                                                      seconds: 2),
-                                                  behavior:
-                                                      SnackBarBehavior.floating,
-                                                ),
-                                              );
-                                              return;
-                                            }
+                                          } else {
+                                            article.likes = prevLikes > 0
+                                                ? prevLikes - 1
+                                                : 0;
                                           }
+                                        });
 
-                                          // No confirmation pop-up: the
-                                          // button's own state shows it,
-                                          // as for like. Failures still
-                                          // say so (above).
-                                        },
-                                      );
-                                    },
-                                  ),
+                                        // 2. Sync to backend (guest or authenticated)
+                                        try {
+                                          // Same call for desk and citizen stories.
+                                          final res =
+                                              await ContentEngagementService
+                                                  .instance
+                                                  .react(article, nextReaction);
+                                          if (mounted) {
+                                            setState(() {
+                                              final l = res['like_count'] ??
+                                                  res['likes_count'] ??
+                                                  res['likes'];
+                                              if (l != null) {
+                                                article.likes =
+                                                    (l as num).toInt();
+                                              }
+                                              final d = res['dislike_count'] ??
+                                                  res['dislikes_count'] ??
+                                                  res['dislikes'];
+                                              if (d != null) {
+                                                article.dislikes =
+                                                    (d as num).toInt();
+                                              }
+                                            });
+                                          }
+                                        } catch (e) {
+                                          debugPrint(
+                                              '[SpotlightNewsCard] Like sync failed: $e');
+                                          if (mounted) {
+                                            AppState.instance.setReaction(
+                                                targetId,
+                                                wasLiked
+                                                    ? 'like'
+                                                    : (wasDisliked
+                                                        ? 'dislike'
+                                                        : 'none'));
+                                            setState(() {
+                                              article.isLiked = wasLiked;
+                                              article.likes = prevLikes;
+                                              article.isDisliked = wasDisliked;
+                                              article.dislikes = prevDislikes;
+                                            });
+                                            messenger.removeCurrentSnackBar();
+                                            messenger.showSnackBar(
+                                              SnackBar(
+                                                content: Text(AppState.instance
+                                                            .language ==
+                                                        'Telugu'
+                                                    ? 'స్పందనను నమోదు చేయలేకపోయాము. మళ్లీ ప్రయత్నించండి.'
+                                                    : 'Could not sync reaction. Please try again.'),
+                                                duration:
+                                                    const Duration(seconds: 2),
+                                                behavior:
+                                                    SnackBarBehavior.floating,
+                                              ),
+                                            );
+                                          }
+                                        }
+                                      },
+                                    );
+                                  },
+                                ),
+                                // Dislike
+                                AnimatedBuilder(
+                                  animation: AppState.instance,
+                                  builder: (context, _) {
+                                    final targetId = article.id.isNotEmpty
+                                        ? article.id
+                                        : article.slug;
+                                    final isDisliked = article.isDisliked ||
+                                        AppState.instance
+                                            .isDisliked(targetId) ||
+                                        (article.id.isNotEmpty &&
+                                            AppState.instance
+                                                .isDisliked(article.id));
+                                    final isLiked = article.isLiked ||
+                                        AppState.instance.isLiked(targetId) ||
+                                        (article.id.isNotEmpty &&
+                                            AppState.instance
+                                                .isLiked(article.id));
+                                    return _buildActionIcon(
+                                      action: NewsAction.dislike,
+                                      isActive: isDisliked,
+                                      guardWhileBusy: true,
+                                      icon: isDisliked
+                                          ? Icons.thumb_down_rounded
+                                          : Icons.thumb_down_alt_outlined,
+                                      color: isDisliked
+                                          ? Colors.redAccent
+                                          : (isDark
+                                              ? AppColors.readingMetaDark
+                                              : const Color(0xFF6B7280)),
+                                      label: _formatCount(article.dislikes),
+                                      onTap: () async {
+                                        final messenger =
+                                            ScaffoldMessenger.of(context);
+                                        HapticFeedback.lightImpact();
+                                        final wasDisliked = isDisliked;
+                                        final wasLiked = isLiked;
+                                        final nextReaction =
+                                            wasDisliked ? 'none' : 'dislike';
+
+                                        // 1. Optimistic local update
+                                        AppState.instance.setReaction(
+                                            targetId, nextReaction);
+                                        final prevLikes = article.likes;
+                                        final prevDislikes = article.dislikes;
+                                        setState(() {
+                                          article.isDisliked =
+                                              (nextReaction == 'dislike');
+                                          if (nextReaction == 'dislike') {
+                                            article.dislikes = wasDisliked
+                                                ? prevDislikes
+                                                : prevDislikes + 1;
+                                            if (wasLiked) {
+                                              article.isLiked = false;
+                                              article.likes = prevLikes > 0
+                                                  ? prevLikes - 1
+                                                  : 0;
+                                            }
+                                          } else {
+                                            article.dislikes = prevDislikes > 0
+                                                ? prevDislikes - 1
+                                                : 0;
+                                          }
+                                        });
+
+                                        // 2. Sync to backend (guest or authenticated)
+                                        try {
+                                          // Same call for desk and citizen stories.
+                                          final res =
+                                              await ContentEngagementService
+                                                  .instance
+                                                  .react(article, nextReaction);
+                                          if (mounted) {
+                                            setState(() {
+                                              final l = res['like_count'] ??
+                                                  res['likes_count'] ??
+                                                  res['likes'];
+                                              if (l != null) {
+                                                article.likes =
+                                                    (l as num).toInt();
+                                              }
+                                              final d = res['dislike_count'] ??
+                                                  res['dislikes_count'] ??
+                                                  res['dislikes'];
+                                              if (d != null) {
+                                                article.dislikes =
+                                                    (d as num).toInt();
+                                              }
+                                            });
+                                          }
+                                        } catch (e) {
+                                          debugPrint(
+                                              '[SpotlightNewsCard] Dislike sync failed: $e');
+                                          if (mounted) {
+                                            AppState.instance.setReaction(
+                                                targetId,
+                                                wasDisliked
+                                                    ? 'dislike'
+                                                    : (wasLiked
+                                                        ? 'like'
+                                                        : 'none'));
+                                            setState(() {
+                                              article.isDisliked = wasDisliked;
+                                              article.dislikes = prevDislikes;
+                                              article.isLiked = wasLiked;
+                                              article.likes = prevLikes;
+                                            });
+                                            messenger.removeCurrentSnackBar();
+                                            messenger.showSnackBar(
+                                              SnackBar(
+                                                content: Text(AppState.instance
+                                                            .language ==
+                                                        'Telugu'
+                                                    ? 'స్పందనను నమోదు చేయలేకపోయాము. మళ్లీ ప్రయత్నించండి.'
+                                                    : 'Could not sync reaction. Please try again.'),
+                                                duration:
+                                                    const Duration(seconds: 2),
+                                                behavior:
+                                                    SnackBarBehavior.floating,
+                                              ),
+                                            );
+                                            return;
+                                          }
+                                        }
+
+                                        // No confirmation pop-up: the
+                                        // button's own state shows it,
+                                        // as for like. Failures still
+                                        // say so (above).
+                                      },
+                                    );
+                                  },
+                                ),
                               ],
                               share: NewsActionButton(
                                 action: NewsAction.share,
@@ -1536,78 +1562,77 @@ class _SpotlightNewsCardState extends State<SpotlightNewsCard> {
                                 onTap: widget.onShare,
                               ),
                               trailing: [
-                                  // Comment (Opens directly without auth gate)
-                                  AnimatedBuilder(
-                                    animation: AppState.instance,
-                                    builder: (context, _) {
-                                      final count = AppState.instance
-                                          .getDisplayCommentCount(
-                                              article.id, article.comments);
-                                      return _buildActionIcon(
-                                        action: NewsAction.comment,
-                                        icon: Icons.chat_bubble_outline_rounded,
-                                        color: isDark
-                                            ? AppColors.readingMetaDark
-                                            : const Color(0xFF6B7280),
-                                        label: _formatCount(count),
-                                        onTap: () {
-                                          HapticFeedback.selectionClick();
-                                          // Sheet, not a pushed page: the post
-                                          // stays on screen behind it.
-                                          CommentsScreen.showSheet(
-                                            context,
-                                            _detailArticle ?? widget.article,
-                                          );
-                                        },
-                                      );
-                                    },
-                                  ),
-                                  // Download poster. Only offered where a
-                                  // poster can actually be generated — without
-                                  // an image there is nothing to put text on.
-                                  if (ShareService.canGeneratePoster(article))
-                                    _buildActionIcon(
-                                      action: NewsAction.download,
-                                      isActive: _posterDownloaded,
-                                      icon: (_downloadingPoster || _videoBusy)
-                                          ? Icons.hourglass_top_rounded
-                                          : (_posterDownloaded
-                                              ? Icons.check_circle_rounded
-                                              : Icons.download_rounded),
-                                      color: _posterDownloaded
-                                          ? Colors.green
-                                          : (isDark
-                                              ? AppColors.readingMetaDark
-                                              : const Color(0xFF6B7280)),
-                                      // Video download: % while it downloads.
-                                      label: !_videoBusy
-                                          ? ''
-                                          : (_videoProgress == null
-                                              ? '…'
-                                              : '${(_videoProgress! * 100).round()}%'),
-                                      // Picture story: straight to the
-                                      // gallery. Video story: image or video.
-                                      onTap: () => _onDownloadTap(article),
-                                    ),
-                                  // More (⋮): Report Story + Bookmark live in
-                                  // a bottom sheet instead of the bar.
-                                  Semantics(
-                                    button: true,
-                                    label:
-                                        AppState.instance.language == 'Telugu'
-                                            ? 'మరిన్ని ఎంపికలు'
-                                            : 'More options',
-                                    child: _buildActionIcon(
-                                      key: const Key('spotlight_more_btn'),
-                                      action: NewsAction.more,
-                                      icon: Icons.more_vert_rounded,
+                                // Comment (Opens directly without auth gate)
+                                AnimatedBuilder(
+                                  animation: AppState.instance,
+                                  builder: (context, _) {
+                                    final count = AppState.instance
+                                        .getDisplayCommentCount(
+                                            article.id, article.comments);
+                                    return _buildActionIcon(
+                                      action: NewsAction.comment,
+                                      icon: Icons.chat_bubble_outline_rounded,
                                       color: isDark
                                           ? AppColors.readingMetaDark
                                           : const Color(0xFF6B7280),
-                                      label: '',
-                                      onTap: () => _showMoreSheet(article),
-                                    ),
+                                      label: _formatCount(count),
+                                      onTap: () {
+                                        HapticFeedback.selectionClick();
+                                        // Sheet, not a pushed page: the post
+                                        // stays on screen behind it.
+                                        CommentsScreen.showSheet(
+                                          context,
+                                          _detailArticle ?? widget.article,
+                                        );
+                                      },
+                                    );
+                                  },
+                                ),
+                                // Download poster. Only offered where a
+                                // poster can actually be generated — without
+                                // an image there is nothing to put text on.
+                                if (ShareService.canGeneratePoster(article))
+                                  _buildActionIcon(
+                                    action: NewsAction.download,
+                                    isActive: _posterDownloaded,
+                                    icon: (_downloadingPoster || _videoBusy)
+                                        ? Icons.hourglass_top_rounded
+                                        : (_posterDownloaded
+                                            ? Icons.check_circle_rounded
+                                            : Icons.download_rounded),
+                                    color: _posterDownloaded
+                                        ? Colors.green
+                                        : (isDark
+                                            ? AppColors.readingMetaDark
+                                            : const Color(0xFF6B7280)),
+                                    // Video download: % while it downloads.
+                                    label: !_videoBusy
+                                        ? ''
+                                        : (_videoProgress == null
+                                            ? '…'
+                                            : '${(_videoProgress! * 100).round()}%'),
+                                    // Picture story: straight to the
+                                    // gallery. Video story: image or video.
+                                    onTap: () => _onDownloadTap(article),
                                   ),
+                                // More (⋮): Report Story + Bookmark live in
+                                // a bottom sheet instead of the bar.
+                                Semantics(
+                                  button: true,
+                                  label: AppState.instance.language == 'Telugu'
+                                      ? 'మరిన్ని ఎంపికలు'
+                                      : 'More options',
+                                  child: _buildActionIcon(
+                                    key: const Key('spotlight_more_btn'),
+                                    action: NewsAction.more,
+                                    icon: Icons.more_vert_rounded,
+                                    color: isDark
+                                        ? AppColors.readingMetaDark
+                                        : const Color(0xFF6B7280),
+                                    label: '',
+                                    onTap: () => _showMoreSheet(article),
+                                  ),
+                                ),
                               ],
                             ),
                           ),

@@ -1,11 +1,15 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vaaradhi/core/ads/ad_event_queue.dart';
 import 'package:vaaradhi/core/media/video_playback_controller.dart';
+import 'package:vaaradhi/core/network/dio_client.dart';
 import 'package:vaaradhi/services/ad_manager.dart';
 import 'package:vaaradhi/models/ad_banner.dart';
+import 'package:vaaradhi/state/app_state.dart';
 import 'package:vaaradhi/widgets/ads/ad_video_preloader.dart';
 import 'package:vaaradhi/widgets/ads/full_screen_ad_image.dart';
 import 'package:vaaradhi/widgets/ads/sponsored_spotlight_ad_card.dart';
@@ -13,17 +17,15 @@ import 'package:vaaradhi/widgets/ads/unified_ad_widget.dart';
 import 'package:vaaradhi/widgets/ads/video_ad_card.dart';
 import 'package:vaaradhi/widgets/ads/video_feed_ad_page.dart';
 import 'package:visibility_detector/visibility_detector.dart';
+import 'ad_experience_test.dart' as fixture;
 
 AdBanner _ad(
-        {String type = 'video', String video = 'https://cdn.test/a.mp4'}) =>
-    AdBanner.fromJson({
-      'id': 'ad-1',
-      'title': 'Vaaradhi Ads',
-      'image_url': 'https://cdn.test/poster.jpg',
-      'video_url': video,
-      'destination_url': 'https://example.com/offer',
-      'ad_type': type,
-    });
+        {String type = 'video',
+        String zone = 'feed',
+        String video = 'https://cdn.test/a.mp4'}) =>
+    fixture
+        .offer(type, zone, destination: 'https://example.com/offer')
+        .copyWith(title: 'Vaaradhi Ads', videoUrl: video);
 
 /// A phone-shaped screen, as on the reported device.
 Future<void> _pump(WidgetTester tester, Widget child) async {
@@ -47,8 +49,20 @@ Future<void> _teardown(WidgetTester tester) async {
 const _screen = Size(360, 800);
 
 void main() {
-  setUp(() =>
-      VisibilityDetectorController.instance.updateInterval = Duration.zero);
+  TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() {
+    VisibilityDetectorController.instance.updateInterval = Duration.zero;
+    SharedPreferences.setMockInitialValues({});
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+            const MethodChannel('plugins.flutter.io/path_provider'),
+            (_) async => Directory.systemTemp.path);
+    AppState.instance.deviceId = 'full-screen-video-fixture';
+    final dio = ApiClient.instance.dio;
+    final previous = dio.httpClientAdapter;
+    dio.httpClientAdapter = fixture.TraceApi();
+    addTearDown(() => dio.httpClientAdapter = previous);
+  });
 
   group('Spotlight: a video ad is a full-screen ad', () {
     testWidgets('it fills the whole page, not a card in a 9:16 frame',
@@ -66,7 +80,7 @@ void main() {
       await _teardown(tester);
     });
 
-    testWidgets('title and Learn More sit over the bottom of the video',
+    testWidgets('advertiser link floats above the bottom of the video page',
         (tester) async {
       await _pump(
           tester,
@@ -75,11 +89,24 @@ void main() {
       final details = find.byKey(const Key('video_ad_details'));
       expect(tester.getBottomLeft(details).dy, _screen.height);
       expect(find.text('Vaaradhi Ads'), findsOneWidget);
-      expect(find.text('Sponsored · example.com'), findsOneWidget);
+      expect(find.text('Sponsored · example.com'), findsNothing);
       expect(find.byKey(const Key('video_ad_cta')), findsOneWidget);
       // The disclosure and Skip still float on top.
-      expect(find.text('Ad'), findsOneWidget);
+      expect(find.text('Sponsored'), findsOneWidget);
       expect(find.text('Skip'), findsOneWidget);
+      await _teardown(tester);
+    });
+
+    testWidgets('fallback sponsor metadata leaves one disclosure and a CTA',
+        (tester) async {
+      await _pump(
+          tester,
+          VideoAdCard(
+              ad: _ad().copyWith(title: 'Sponsored Promotion'),
+              fullScreen: true));
+      expect(find.text('Sponsored Promotion'), findsNothing);
+      expect(find.text('Sponsored'), findsOneWidget);
+      expect(find.text('Learn more'), findsOneWidget);
       await _teardown(tester);
     });
   });
@@ -90,7 +117,7 @@ void main() {
 
     testWidgets('a video ad fills the page; Skip is at the top right',
         (tester) async {
-      await _pump(tester, page(_ad()));
+      await _pump(tester, page(_ad(zone: 'video_feed')));
       final ad = find.byKey(const Key('video_ad_full_screen'));
       expect(tester.getSize(ad), _screen);
       final skip =
@@ -100,9 +127,18 @@ void main() {
       await _teardown(tester);
     });
 
-    testWidgets('a poster with a video attached keeps its own layout',
+    testWidgets('a banner with a video attached keeps its own layout',
         (tester) async {
-      await _pump(tester, page(_ad(type: 'poster')));
+      await _pump(
+          tester,
+          VideoFeedContent(
+            banner: _ad(type: 'banner', zone: 'video_feed'),
+            active: true,
+            exposureKey: 'banner_with_video',
+            child: const SizedBox.expand(),
+          ));
+      expect(find.byKey(const Key('video_feed_ad_skip')), findsNothing);
+      expect(find.byKey(const Key('video_feed_banner_close')), findsOneWidget);
       expect(find.byKey(const Key('video_ad_full_screen')), findsNothing);
       expect(find.byType(UnifiedAdWidget), findsOneWidget);
       await _teardown(tester);
@@ -125,16 +161,19 @@ void main() {
         home: Scaffold(
             body: SingleChildScrollView(child: VideoAdCard(ad: _ad())))));
     await tester.pump();
-    expect(find.text('SPONSORED VIDEO'), findsOneWidget);
+    expect(find.text('Sponsored video'), findsOneWidget);
     expect(find.byKey(const Key('video_ad_full_screen')), findsNothing);
     await _teardown(tester);
   });
 
   group('fill rule for video', () {
     const phone = 9 / 20;
-    test('a portrait video fills a tall phone', () {
+    test('standard portrait fills with bounded side cropping', () {
+      expect(FullScreenAdImage.videoFills(phone, phone), isTrue);
       expect(FullScreenAdImage.videoFills(9 / 16, phone), isTrue);
-      expect(FullScreenAdImage.videoFills(4 / 5, phone), isTrue);
+      expect(FullScreenAdImage.videoFills(9 / 16, 9 / 21), isTrue);
+      expect(FullScreenAdImage.videoFills(9 / 16, 9 / 22), isFalse);
+      expect(FullScreenAdImage.videoFills(4 / 5, phone), isFalse);
     });
     test('a wide or square video is shown whole', () {
       expect(FullScreenAdImage.videoFills(16 / 9, phone), isFalse);
@@ -185,10 +224,10 @@ void main() {
     });
 
     test('Spotlight gives an untimed video no 5 second limit', () {
-      final src = File('lib/spotlight/spotlight_screen.dart')
+      final src = File('lib/widgets/ads/spotlight_ad_page.dart')
           .readAsStringSync()
           .replaceAll('\r\n', '\n');
-      expect(src, contains('videoUrl.trim().isNotEmpty ? 0 : 5'));
+      expect(src, contains('AdPresentationType.videoCard ? 0 : 5'));
     });
   });
 
@@ -246,8 +285,8 @@ void main() {
     expect(read('lib/widgets/ads/ad_video_preloader.dart'),
         contains('isMuted: false'));
     final splash = read('lib/screens/splash_screen.dart');
-    final init = splash.substring(splash.indexOf('void _initVideoPlayer'));
-    expect(init.substring(0, 700), contains('isMuted: false'));
+    final video = splash.substring(splash.indexOf('return VideoAdCard('));
+    expect(video.substring(0, 350), contains('fullScreen: true'));
   });
 
   group('a video ad plays once, in step with its countdown', () {
@@ -258,7 +297,6 @@ void main() {
       for (final p in [
         'lib/widgets/ads/video_ad_card.dart',
         'lib/widgets/ads/ad_video_preloader.dart',
-        'lib/screens/splash_screen.dart',
       ]) {
         final src = read(p);
         expect(src, isNot(contains('loop: true')), reason: p);

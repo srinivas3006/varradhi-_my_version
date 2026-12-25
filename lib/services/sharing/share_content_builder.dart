@@ -56,6 +56,7 @@ class ShareContentBuilder {
       contentId: article.id,
       title: article.title.trim(),
       description: article.summary.trim(),
+      articleBody: article.body,
       imageUrl: _firstImage(article),
       videoUrl: article.effectiveVideoUrl.isEmpty
           ? null

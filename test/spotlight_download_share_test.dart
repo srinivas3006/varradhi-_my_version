@@ -83,9 +83,11 @@ void main() {
       final screen =
           File('lib/spotlight/spotlight_screen.dart').readAsStringSync();
       expect(screen, contains('ShareService.shareNow('));
+      expect(screen, isNot(contains('share_preparing')));
+      expect(screen, contains('ShareService.prepareNextShare('));
       final svc = File('lib/utils/share_service.dart').readAsStringSync();
       final fn = svc.substring(svc.indexOf('static Future<void> shareNow('),
-          svc.indexOf('static const slowAfter'));
+          svc.indexOf('static void trackShare('));
       expect(fn, isNot(contains('Share.share(')),
           reason: 'never a bare link instead of the card');
       expect(fn, contains('shareArticle('));

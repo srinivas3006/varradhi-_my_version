@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vaaradhi/localization/app_translations.dart';
 import 'package:vaaradhi/localization/location_translations.dart';
@@ -59,6 +60,13 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
       addTearDown(() => tester.view.resetPhysicalSize());
 
+      PackageInfo.setMockInitialValues(
+        appName: 'Vaaradhi',
+        packageName: 'com.varadhi',
+        version: '1.8.7',
+        buildNumber: '26',
+        buildSignature: '',
+      );
       await tester.pumpWidget(
         MaterialApp(
           theme: ThemeData.light(),
@@ -85,12 +93,12 @@ void main() {
       expect(find.text('సేవా నిబంధనలు'), findsOneWidget);
 
       // Verify app version in Telugu
-      expect(find.text('వారధి న్యూస్ v1.0.0'), findsOneWidget);
+      expect(find.text('వారధి న్యూస్ v1.8.7 (26)'), findsOneWidget);
 
       // Verify no raw English key leaks
       expect(find.text('notifications'), findsNothing);
       expect(find.text('Guest User'), findsNothing);
-      expect(find.text('Vaaradhi v1.0.0'), findsNothing);
+      expect(find.text('Vaaradhi v1.8.7 (26)'), findsNothing);
     });
   });
 }

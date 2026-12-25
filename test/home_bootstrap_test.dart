@@ -40,7 +40,9 @@ Map<String, dynamic> _homeBody() => {
       'data': {
         'sections': {
           'personalized': [_article('p1'), _article('p2')],
-          'local': {'items': [_article('l1')]},
+          'local': {
+            'items': [_article('l1')]
+          },
         },
         'cache_ttl_seconds': 120,
         'offline_support': {
@@ -86,8 +88,8 @@ void main() {
       final a = b.personalized.single;
       expect(a.slug, 'article-c80adb24b8d8');
       expect(a.slug, isNot(a.id));
-      expect(a.shareUrl,
-          'https://vaaradhinews.com/article/article-c80adb24b8d8/');
+      expect(
+          a.shareUrl, 'https://vaaradhinews.com/article/article-c80adb24b8d8/');
       expect(a.isBreaking, isTrue);
     });
 
@@ -113,8 +115,14 @@ void main() {
       final b = HomeBootstrap.parse({
         'data': {
           'sections': [
-            {'key': 'personalized', 'items': [_article('a')]},
-            {'type': 'local', 'results': [_article('b')]},
+            {
+              'key': 'personalized',
+              'items': [_article('a')]
+            },
+            {
+              'type': 'local',
+              'results': [_article('b')]
+            },
           ],
         },
       }, lite: true);
@@ -140,7 +148,8 @@ void main() {
     test('sends location, mode and limit — and no scope', () async {
       final a = _Adapter((_) => (200, _homeBody()));
       final repo = HomeFeedRepository.forTesting(_dio(a));
-      await repo.fetch(viewer: 'guest',
+      await repo.fetch(
+          viewer: 'guest',
           lang: 'te',
           state: 'Telangana',
           district: 'Suryapet',
@@ -159,10 +168,33 @@ void main() {
       expect(q['limit'], '10');
     });
 
+    test('concurrent Home loads share only the same reader and place',
+        () async {
+      final adapter = _Adapter((_) => (200, _homeBody()));
+      final repo = HomeFeedRepository.forTesting(_dio(adapter));
+      Future<HomeBootstrap?> load(String viewer, String district) => repo.fetch(
+          viewer: viewer,
+          state: 'Telangana',
+          district: district,
+          subdistrict: '',
+          village: '');
+      final results = await Future.wait([
+        load('guest', 'Suryapet'),
+        load('guest', 'Suryapet'),
+        load('guest', 'Hyderabad'),
+        load('user:1', 'Suryapet'),
+      ]);
+      expect(adapter.requests, hasLength(3));
+      expect(results[0], same(results[1]));
+      expect(results[0], isNot(same(results[2])));
+      expect(results[0], isNot(same(results[3])));
+    });
+
     test('honours cache_ttl_seconds, refresh bypasses it', () async {
       final a = _Adapter((_) => (200, _homeBody()));
       final repo = HomeFeedRepository.forTesting(_dio(a));
-      Future<HomeBootstrap?> go({bool force = false}) => repo.fetch(viewer: 'guest',
+      Future<HomeBootstrap?> go({bool force = false}) => repo.fetch(
+          viewer: 'guest',
           state: 'Telangana',
           district: 'Suryapet',
           subdistrict: '',
@@ -178,14 +210,22 @@ void main() {
     test('the last response is kept on the device for an instant start',
         () async {
       final a = _Adapter((_) => (200, _homeBody()));
-      await HomeFeedRepository.forTesting(_dio(a)).fetch(viewer: 'guest',
-          state: 'Telangana', district: 'Suryapet', subdistrict: '', village: '');
+      await HomeFeedRepository.forTesting(_dio(a)).fetch(
+          viewer: 'guest',
+          state: 'Telangana',
+          district: 'Suryapet',
+          subdistrict: '',
+          village: '');
 
       // A fresh repository (new app launch) with no network.
-      final offline = HomeFeedRepository.forTesting(
-          _dio(_Adapter((_) => (500, {}))));
-      final cached = await offline.cached(viewer: 'guest',
-          state: 'Telangana', district: 'Suryapet', subdistrict: '', village: '');
+      final offline =
+          HomeFeedRepository.forTesting(_dio(_Adapter((_) => (500, {}))));
+      final cached = await offline.cached(
+          viewer: 'guest',
+          state: 'Telangana',
+          district: 'Suryapet',
+          subdistrict: '',
+          village: '');
       expect(cached, isNotNull);
       expect(cached!.fromDeviceCache, isTrue);
       expect(cached.personalized, hasLength(2));
@@ -195,8 +235,12 @@ void main() {
       final repo = HomeFeedRepository.forTesting(
           _dio(_Adapter((_) => (404, {'detail': 'Not found.'}))));
       expect(
-          await repo.fetch(viewer: 'guest',
-              state: '', district: '', subdistrict: '', village: ''),
+          await repo.fetch(
+              viewer: 'guest',
+              state: '',
+              district: '',
+              subdistrict: '',
+              village: ''),
           isNull);
     });
   });
@@ -206,7 +250,11 @@ void main() {
       final r = SearchResult.parse({
         'data': {
           'results': [],
-          'suggestions': ['Suryapet', {'text': 'Kodad'}, 'Suryapet'],
+          'suggestions': [
+            'Suryapet',
+            {'text': 'Kodad'},
+            'Suryapet'
+          ],
           'filters': {},
           'cache_ttl_seconds': 30,
         },
@@ -249,8 +297,7 @@ void main() {
     });
   });
 
-  test('home header: Search and Notifications only, no Spotlight button',
-      () {
+  test('home header: Search and Notifications only, no Spotlight button', () {
     final src = File('lib/screens/news_feed_tab.dart').readAsStringSync();
     expect(src, isNot(contains('Icons.auto_awesome_rounded')));
     expect(src, isNot(contains('SpotlightScreen')));

@@ -26,7 +26,7 @@ class ZoneAds {
       return ads
           .where((ad) =>
               ad.id.isNotEmpty &&
-              ids.add(ad.id) &&
+              ids.add(ad.offerKey) &&
               ad.placementZone.trim().toLowerCase() == canonical &&
               AdPlacement.supports(canonical, ad))
           .toList();

@@ -45,7 +45,7 @@ void main() {
         .readAsStringSync()
         .replaceAll('\r\n', '\n');
     for (final draw in [
-      'captureFromLongWidget(',
+      'longWidgetToUiImage(',
       'captureFromWidget(',
       'picture.toImage(',
     ]) {

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:async';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -12,6 +13,7 @@ import 'package:vaaradhi/models/ugc_draft.dart';
 import 'package:vaaradhi/repositories/ugc_draft_repository.dart';
 import 'package:vaaradhi/repositories/ugc_repository.dart';
 import 'package:vaaradhi/state/app_state.dart';
+import 'package:vaaradhi/screens/create_post_screen.dart';
 import 'package:vaaradhi/widgets/ugc_location_sheet.dart';
 
 DioException _backend(int status, String message) {
@@ -38,11 +40,26 @@ class _Repo extends UgcRepository {
   Object? submitError;
   int submitCalls = 0;
   int uploadCalls = 0;
+  int reconciliationCalls = 0;
+  String? recoveredId;
+  Object? reconciliationError;
+  bool missingId = false;
+  Completer<void>? holdSubmit;
+
+  @override
+  Future<String?> findRecentSubmission(
+      {required String title, required DateTime since}) async {
+    reconciliationCalls++;
+    if (reconciliationError != null) throw reconciliationError!;
+    return recoveredId;
+  }
 
   @override
   Future<Map<String, dynamic>> submitPost(Map<String, dynamic> data) async {
     submitCalls++;
     lastPayload = data;
+    if (holdSubmit != null) await holdSubmit!.future;
+    if (missingId) return {};
     if (submitError != null) throw submitError!;
     return {'id': 'sub-$submitCalls'};
   }
@@ -75,6 +92,12 @@ class _Repo extends UgcRepository {
     if (uploadError != null) throw uploadError!;
     return {'status': 'ok'};
   }
+}
+
+class _UnwritableDrafts extends UgcDraftRepository {
+  @override
+  Future<void> saveRecoveryDraft(UgcDraft draft) async =>
+      throw StateError('Test storage unavailable');
 }
 
 Category _cat(String slug, String name, int order, {bool active = true}) =>
@@ -127,7 +150,7 @@ void main() {
   }
 
   Future<UgcController> ready(WidgetTester tester, _Repo repo,
-      {int images = 1, bool video = false}) async {
+      {int images = 1, bool video = false, UgcDraftRepository? drafts}) async {
     final paths = [
       for (var i = 0; i < images; i++)
         (File('${tempDir.path}/pic$i.${video ? 'mp4' : 'jpg'}')
@@ -142,7 +165,9 @@ void main() {
       filePaths: paths,
     ));
     final c = UgcController(
-        ugcRepository: repo, categoriesLoader: () async => _liveCategories);
+        ugcRepository: repo,
+        draftRepository: drafts,
+        categoriesLoader: () async => _liveCategories);
     await tester.runAsync(() async {
       await c.loadCategories();
       await c.checkForPendingDraft();
@@ -150,6 +175,188 @@ void main() {
     });
     return c;
   }
+
+  testWidgets('opening the post screen preserves uncertain recovery state',
+      (tester) async {
+    final c = await ready(tester, _Repo());
+    final saved = UgcDraft(
+      title: c.title,
+      description: c.description,
+      category: c.category,
+      type: 'IMAGE',
+      filePaths: c.selectedImagePaths,
+      unconfirmedSubmitAt: DateTime.now(),
+      unconfirmedTitle: c.title,
+      mobile: AppState.instance.ugcVerifiedMobile,
+    );
+    c.dispose();
+    final reopened = UgcController(
+        ugcRepository: _Repo(), categoriesLoader: () async => _liveCategories);
+    AppState.instance.isLoggedIn = false;
+    await tester
+        .runAsync(() => UgcDraftRepository.instance.saveRecoveryDraft(saved));
+    await tester
+        .pumpWidget(MaterialApp(home: CreatePostScreen(controller: reopened)));
+    await tester
+        .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pump();
+    expect(reopened.title, saved.title);
+    expect((await UgcDraftRepository.instance.loadDraft())!.unconfirmedSubmitAt,
+        isNotNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('recovery storage failure prevents the non-idempotent POST',
+      (tester) async {
+    final context = await pumpContext(tester);
+    final repo = _Repo();
+    final c = await ready(tester, repo, drafts: _UnwritableDrafts());
+    await tester.runAsync(() => c.submitNews(context));
+    expect(repo.submitCalls, 0);
+    expect(c.status, UgcUploadStatus.failed);
+    c.dispose();
+  });
+
+  testWidgets(
+      '502 creation survives reopening and reconciles without another POST',
+      (tester) async {
+    final context = await pumpContext(tester);
+    final repo = _Repo()..submitError = _backend(502, 'Bad gateway');
+    final c = await ready(tester, repo);
+    await tester.runAsync(() => c.submitNews(context));
+    final draft = await UgcDraftRepository.instance.loadDraft();
+    expect(draft!.unconfirmedSubmitAt, isNotNull);
+    expect(draft.submissionId, isNull);
+    c.dispose();
+    repo.submitError = null;
+    repo.recoveredId = 'server-created-before-502';
+    final reopened = UgcController(
+        ugcRepository: repo, categoriesLoader: () async => _liveCategories);
+    await tester.runAsync(() async {
+      await reopened.loadCategories();
+      expect(await reopened.resumeUnfinishedUpload(), isTrue);
+      expect(await reopened.submitNews(context), isTrue);
+    });
+    expect(repo.submitCalls, 1);
+    expect(repo.reconciliationCalls, 1);
+    expect(reopened.lastCompletedSubmissionId, 'server-created-before-502');
+    reopened.dispose();
+  });
+
+  testWidgets('empty or failed reconciliation never blindly resubmits',
+      (tester) async {
+    final context = await pumpContext(tester);
+    final repo = _Repo()..submitError = _backend(502, 'Bad gateway');
+    final c = await ready(tester, repo);
+    await tester.runAsync(() => c.submitNews(context));
+    repo.submitError = null;
+    await tester.runAsync(() => c.submitNews(context));
+    expect(repo.submitCalls, 1);
+    expect((await UgcDraftRepository.instance.loadDraft())!.unconfirmedSubmitAt,
+        isNotNull);
+    repo.reconciliationError = StateError('offline');
+    await tester.runAsync(() => c.submitNews(context));
+    expect(repo.submitCalls, 1);
+    expect(repo.uploadCalls, 0);
+    c.dispose();
+  });
+
+  testWidgets(
+      'edited content cannot be uploaded to an uncertain old submission',
+      (tester) async {
+    final context = await pumpContext(tester);
+    final repo = _Repo()..submitError = _backend(502, 'Bad gateway');
+    final c = await ready(tester, repo);
+    await tester.runAsync(() => c.submitNews(context));
+    repo.recoveredId = 'previous-fixture';
+    c.setDescription('A different description for a different report.');
+    await tester.runAsync(() => c.submitNews(context));
+    expect(repo.submitCalls, 1);
+    expect(repo.uploadCalls, 0);
+    c.dispose();
+  });
+
+  testWidgets(
+      'definitive creation rejection permits a deliberate corrected retry',
+      (tester) async {
+    final context = await pumpContext(tester);
+    final repo = _Repo()..submitError = _backend(400, 'Invalid title');
+    final c = await ready(tester, repo);
+    await tester.runAsync(() => c.submitNews(context));
+    repo.submitError = null;
+    await tester.runAsync(() => c.submitNews(context));
+    expect(repo.submitCalls, 2);
+    expect(repo.reconciliationCalls, 0);
+    expect(c.status, UgcUploadStatus.completed);
+    c.dispose();
+  });
+
+  testWidgets('HTTP 408 creation requires reconciliation before retry',
+      (tester) async {
+    final context = await pumpContext(tester);
+    final repo = _Repo()..submitError = _backend(408, 'Request timed out');
+    final c = await ready(tester, repo);
+    await tester.runAsync(() => c.submitNews(context));
+    await tester.runAsync(() => c.submitNews(context));
+    expect(repo.submitCalls, 1);
+    expect(repo.reconciliationCalls, 1);
+    c.dispose();
+  });
+
+  testWidgets('503 during media keeps ID and waits for manual retry',
+      (tester) async {
+    final context = await pumpContext(tester);
+    final repo = _Repo()..uploadError = _backend(503, 'Unavailable');
+    final c = await ready(tester, repo);
+    await tester.runAsync(() => c.submitNews(context));
+    expect(repo.uploadCalls, 1);
+    expect(
+        (await UgcDraftRepository.instance.loadDraft())!.submissionId, 'sub-1');
+    repo.uploadError = null;
+    await tester.runAsync(() => c.submitNews(context));
+    expect(repo.submitCalls, 1);
+    expect(repo.uploadCalls, 2);
+    expect(c.status, UgcUploadStatus.completed);
+    c.dispose();
+  });
+
+  testWidgets('missing creation ID keeps recovery marker', (tester) async {
+    final context = await pumpContext(tester);
+    final repo = _Repo()..missingId = true;
+    final c = await ready(tester, repo);
+    await tester.runAsync(() => c.submitNews(context));
+    await tester.runAsync(() => c.submitNews(context));
+    expect(repo.submitCalls, 1);
+    expect((await UgcDraftRepository.instance.loadDraft())!.unconfirmedSubmitAt,
+        isNotNull);
+    c.dispose();
+  });
+
+  testWidgets('concurrent taps cannot issue duplicate creation requests',
+      (tester) async {
+    final context = await pumpContext(tester);
+    final repo = _Repo();
+    final c = await ready(tester, repo);
+    await tester.runAsync(() async {
+      repo.holdSubmit = Completer<void>();
+      final first = c.submitNews(context);
+      expect(await c.submitNews(context), isFalse);
+      for (var i = 0; i < 200 && repo.submitCalls == 0; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      if (repo.submitCalls == 0) {
+        repo.holdSubmit!.complete();
+        fail('Submit did not start: ${c.status} ${c.errorMessage}');
+      }
+      expect(
+          (await UgcDraftRepository.instance.loadDraft())!.unconfirmedSubmitAt,
+          isNotNull);
+      repo.holdSubmit!.complete();
+      expect(await first, isTrue);
+    });
+    expect(repo.submitCalls, 1);
+    c.dispose();
+  });
 
   testWidgets('multiple selected videos are all sent in one batch',
       (tester) async {

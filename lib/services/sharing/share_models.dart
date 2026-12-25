@@ -36,6 +36,7 @@ class ShareContent {
     required this.title,
     this.canonicalUrl,
     this.description = '',
+    this.articleBody = '',
     this.imageUrl,
     this.videoUrl,
     this.creator,
@@ -53,6 +54,8 @@ class ShareContent {
   bool get isShareable =>
       isPublic && canonicalUrl != null && canonicalUrl!.isNotEmpty;
   final String description;
+  /// Caption source only. The image template still uses the short description.
+  final String articleBody;
   final String? imageUrl;
   final String? videoUrl;
   final String? creator;

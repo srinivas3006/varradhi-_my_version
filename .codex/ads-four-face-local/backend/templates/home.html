@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>VARADHI Backend API Portal</title>
+  <style>
+    :root {
+      --bg: #0b0d12;
+      --panel: #121721;
+      --panel-2: #18202c;
+      --line: #2b3545;
+      --text: #f7f9fc;
+      --muted: #aeb8c8;
+      --soft: #7f8b9d;
+      --brand: #ff7a1a;
+      --brand-2: #ffc247;
+      --green: #2bd576;
+      --blue: #5ab0ff;
+      --yellow: #ffd43b;
+      --red: #ff6b6b;
+      --radius: 8px;
+      --mono: Consolas, "SFMono-Regular", Menlo, Monaco, monospace;
+      --sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.55;
+      background:
+        linear-gradient(135deg, rgba(255,122,26,.15), transparent 34rem),
+        radial-gradient(circle at 86% 10%, rgba(90,176,255,.16), transparent 28rem),
+        var(--bg);
+    }
+    a { color: inherit; }
+    code, .mono { font-family: var(--mono); }
+    nav {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      min-height: 64px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 18px;
+      padding: 0 28px;
+      background: rgba(11,13,18,.94);
+      border-bottom: 1px solid var(--line);
+      backdrop-filter: blur(16px);
+    }
+    .logo { font-weight: 900; letter-spacing: .2px; }
+    .logo span { color: var(--brand); }
+    .nav-links { display: flex; gap: 15px; flex-wrap: wrap; }
+    .nav-links a { color: var(--muted); font-size: 13px; font-weight: 750; text-decoration: none; }
+    .nav-links a:hover { color: var(--brand-2); }
+    .wrap { width: min(1180px, calc(100% - 40px)); margin: 0 auto; }
+    .hero { padding: 78px 0 48px; }
+    .eyebrow { color: var(--brand-2); font-family: var(--mono); font-size: 12px; letter-spacing: .12em; text-transform: uppercase; margin-bottom: 16px; }
+    h1 { max-width: 1020px; margin: 0; font-size: clamp(38px, 6vw, 70px); line-height: 1; letter-spacing: -1px; }
+    .lead { max-width: 900px; color: var(--muted); font-size: 18px; margin: 24px 0 0; }
+    .actions { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 28px; }
+    .button { display: inline-flex; align-items: center; min-height: 42px; padding: 0 16px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text); text-decoration: none; font-family: var(--mono); font-size: 12px; font-weight: 850; }
+    .button.primary { background: var(--brand); border-color: var(--brand); color: #1d0b00; }
+    .button:hover { border-color: var(--brand-2); }
+    .stats, .grid-4, .grid-3, .grid-2 { display: grid; gap: 12px; }
+    .stats { grid-template-columns: repeat(4, 1fr); margin-top: 36px; }
+    .grid-4 { grid-template-columns: repeat(4, 1fr); }
+    .grid-3 { grid-template-columns: repeat(3, 1fr); }
+    .grid-2 { grid-template-columns: repeat(2, 1fr); }
+    .stat, .card, details, .note { background: rgba(18,23,33,.94); border: 1px solid var(--line); border-radius: var(--radius); }
+    .stat, .card, .note { padding: 18px; }
+    .stat strong { display: block; font-size: 28px; line-height: 1; }
+    .stat span { color: var(--soft); font-size: 12px; font-family: var(--mono); text-transform: uppercase; }
+    section { padding: 50px 0; border-top: 1px solid rgba(43,53,69,.78); }
+    .section-head { display: flex; justify-content: space-between; align-items: end; gap: 20px; margin-bottom: 22px; }
+    h2 { margin: 0; font-size: 30px; letter-spacing: -.3px; }
+    h3 { margin: 0 0 8px; font-size: 16px; }
+    p { margin: 0; }
+    .section-head p, .card p, .card li, .note { color: var(--muted); }
+    .card ul { margin: 12px 0 0; padding-left: 18px; color: var(--muted); font-size: 14px; }
+    .tag { display: inline-flex; min-height: 24px; align-items: center; padding: 0 8px; border-radius: 4px; background: rgba(255,122,26,.13); color: var(--brand-2); border: 1px solid rgba(255,122,26,.32); font-family: var(--mono); font-size: 11px; white-space: nowrap; }
+    table { width: 100%; border-collapse: collapse; overflow: hidden; border-radius: var(--radius); }
+    th, td { border-bottom: 1px solid var(--line); padding: 11px 12px; text-align: left; vertical-align: top; }
+    th { color: var(--soft); background: var(--panel-2); font-family: var(--mono); font-size: 11px; text-transform: uppercase; }
+    td { color: var(--muted); font-size: 14px; background: rgba(18,23,33,.76); }
+    tr:last-child td { border-bottom: 0; }
+    td:first-child, td:nth-child(2) { color: var(--text); font-family: var(--mono); font-size: 13px; }
+    .method { display: inline-flex; min-width: 54px; justify-content: center; border-radius: 4px; padding: 2px 7px; font-size: 11px; font-weight: 850; }
+    .get { color: var(--green); background: rgba(43,213,118,.12); }
+    .post { color: var(--blue); background: rgba(90,176,255,.12); }
+    .patch { color: var(--yellow); background: rgba(255,212,59,.12); }
+    .delete { color: var(--red); background: rgba(255,107,107,.12); }
+    details { margin-bottom: 10px; overflow: hidden; }
+    summary { cursor: pointer; padding: 14px 16px; font-weight: 850; list-style: none; display: flex; justify-content: space-between; gap: 16px; }
+    summary::-webkit-details-marker { display: none; }
+    details[open] summary { border-bottom: 1px solid var(--line); color: var(--brand-2); }
+    .detail-body { overflow-x: auto; }
+    .small { color: var(--soft); font-size: 12px; }
+    footer { padding: 34px 0 54px; color: var(--soft); font-size: 13px; border-top: 1px solid var(--line); }
+    @media (max-width: 960px) {
+      nav { align-items: flex-start; flex-direction: column; padding: 14px 20px; }
+      .stats, .grid-4, .grid-3, .grid-2 { grid-template-columns: 1fr; }
+      .section-head { align-items: flex-start; flex-direction: column; }
+      th, td { min-width: 160px; }
+    }
+  </style>
+</head>
+<body>
+  <nav>
+    <div class="logo">VARADHI<span>Backend</span></div>
+    <div class="nav-links">
+      <a href="#overview">Overview</a>
+      <a href="#canonical">Canonical</a>
+      <a href="#public-apis">Public APIs</a>
+      <a href="#user-apis">User APIs</a>
+      <a href="#admin-apis">Admin APIs</a>
+      <a href="#docs">Docs</a>
+      <a href="#ops">Ops</a>
+    </div>
+  </nav>
+
+  <main>
+    <header class="hero wrap">
+      <div class="eyebrow">Production API portal</div>
+      <h1>VARADHI backend for hyperlocal news, UGC, ads, notifications, analytics, and AI personalization.</h1>
+      <p class="lead">
+        This is the backend handoff page for frontend developers, QA, admins, and deployment checks. Runtime responses use the VARADHI envelope: <code>{"data": ..., "meta": ..., "errors": ...}</code>.
+      </p>
+      <div class="actions">
+        <a class="button primary" href="/api/docs/">Swagger</a>
+        <a class="button" href="/api/redoc/">Redoc</a>
+        <a class="button" href="/api/schema/">OpenAPI</a>
+        <a class="button" href="/api/v1/health/">Health</a>
+        <a class="button" href="/admin/">Django Admin</a>
+      </div>
+      <div class="stats">
+        <div class="stat"><strong>v1</strong><span>API Contract</span></div>
+        <div class="stat"><strong>Public</strong><span>Read Before Login</span></div>
+        <div class="stat"><strong>JWT</strong><span>User/Admin Writes</span></div>
+        <div class="stat"><strong>LGD</strong><span>Location Master</span></div>
+      </div>
+    </header>
+
+    <section id="overview">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="tag">Platform</span>
+            <h2>Backend Capabilities</h2>
+            <p>VARADHI is an APK-first local news backend with public feeds, authenticated UGC, canonical location personalization, moderation, ads, notifications, analytics, and admin operations.</p>
+          </div>
+        </div>
+        <div class="grid-4">
+          <div class="card"><h3>News</h3><p>Articles, feed, unified feed, breaking/featured flags, search, recommendations, live news, videos, shorts, polls, CMS, quotes, posters, and e-paper.</p></div>
+          <div class="card"><h3>UGC</h3><p>OTP, submission, media upload, moderation queue, branded media, reporter dashboard, rewards hook, trust score, and public UGC feed.</p></div>
+          <div class="card"><h3>Hyperlocal</h3><p>Location Master with State, District, Subdistrict/Mandal, Village, aliases, Telugu names, LGD codes, and canonical feed matching.</p></div>
+          <div class="card"><h3>Growth</h3><p>Ad booking, ad decisioning, push notifications, analytics events, live trends, and AI personalization layered on current feeds.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="canonical">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="tag">Canonical Location Architecture</span>
+            <h2>Location Master</h2>
+            <p>New backend phases use canonical locations internally while keeping existing frontend fields like state, district, subdistrict, and village.</p>
+          </div>
+        </div>
+        <div class="grid-3">
+          <div class="card"><h3>Hierarchy</h3><p><code>State -> District -> Subdistrict/Mandal -> Village</code></p><ul><li>English and Telugu names</li><li>Aliases and slugs</li><li>LGD codes</li><li>Pincode and coordinates</li></ul></div>
+          <div class="card"><h3>Integrated Modules</h3><p>Articles, users, feed, search, recommendations, notifications, analytics, trends, and UGC now prefer canonical location data where available.</p></div>
+          <div class="card"><h3>Backward Compatible</h3><p>Frontend payloads continue returning text fields. Canonical IDs are optional/internal except dedicated location picker/profile APIs.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="public-apis">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="tag">Public Before Login</span>
+            <h2>Frontend Read APIs</h2>
+            <p>These are safe for APK/home/search/read flows before login.</p>
+          </div>
+        </div>
+        <table>
+          <thead><tr><th>Method</th><th>Endpoint</th><th>Purpose</th></tr></thead>
+          <tbody>
+            <tr><td><span class="method get">GET</span></td><td>/api/v1/articles/feed/</td><td>Main/local article feed with canonical-first location filtering and legacy fallback.</td></tr>
+            <tr><td><span class="method get">GET</span></td><td>/api/v1/articles/{slug}/</td><td>Article detail.</td></tr>
+            <tr><td><span class="method get">GET</span></td><td>/api/v1/articles/{article_id}/comments/</td><td>Public published comments and replies for an article.</td></tr>
+            <tr><td><span class="method get">GET</span></td><td>/api/v1/feed/</td><td>Unified feed combining articles, UGC, and live items.</td></tr>
+            <tr><td><span class="method get">GET</span></td><td>/api/v1/search/?q=keyword</td><td>Article search with canonical location matching.</td></tr>
+            <tr><td><span class="method get">GET</span></td><td>/api/v1/categories/</td><td>News categories.</td></tr>
+            <tr><td><span class="method get">GET</span></td><td>/api/v1/locations/search/?q=kesaram</td><td>Location picker search across states, districts, mandals, villages, aliases, and pincodes.</td></tr>
+            <tr><td><span class="method get">GET</span></td><td>/api/v1/ugc/feed/</td><td>Approved UGC feed, canonical-first local filtering.</td></tr>
+            <tr><td><span class="method get">GET</span></td><td>/api/v1/ads/</td><td>Ad inventory with decision-engine ranking.</td></tr>
+            <tr><td><span class="method get">GET</span></td><td>/api/v1/ads/areas/</td><td>Advertisement booking areas.</td></tr>
+            <tr><td><span class="method get">GET</span></td><td>/api/v1/ads/pricing/</td><td>Advertisement pricing lookup.</td></tr>
+            <tr><td><span class="method get">GET</span></td><td>/api/v1/polls/</td><td>Public polls.</td></tr>
+            <tr><td><span class="method get">GET</span></td><td>/api/v1/posters/</td><td>Poster/info card list.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="user-apis">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="tag">JWT Required</span>
+            <h2>User and APK APIs</h2>
+            <p>Use Bearer JWT after login. Guest location APIs are public and session-backed.</p>
+          </div>
+        </div>
+        <div class="grid-2">
+          <details open>
+            <summary>Article Engagement <span class="small">reactions and comments</span></summary>
+            <div class="detail-body"><table><tbody>
+              <tr><td><span class="method patch">PUT</span></td><td>/api/v1/articles/{article_id}/reaction/</td><td>Set authenticated or guest article reaction.</td></tr>
+              <tr><td><span class="method delete">DELETE</span></td><td>/api/v1/articles/{article_id}/reaction/</td><td>Remove authenticated or guest article reaction.</td></tr>
+              <tr><td><span class="method post">POST</span></td><td>/api/v1/articles/{article_id}/comments/</td><td>Create top-level comment or reply. JWT required.</td></tr>
+              <tr><td><span class="method patch">PATCH</span></td><td>/api/v1/articles/comments/{comment_id}/</td><td>Edit own comment. Published edits return to moderation.</td></tr>
+              <tr><td><span class="method delete">DELETE</span></td><td>/api/v1/articles/comments/{comment_id}/</td><td>Soft-delete own/admin comment through lifecycle.</td></tr>
+              <tr><td><span class="method post">POST</span></td><td>/api/v1/articles/comments/{comment_id}/report/</td><td>Report a published comment. JWT required.</td></tr>
+            </tbody></table></div>
+          </details>
+          <details open>
+            <summary>UGC Flow <span class="small">OTP, submit, media, reporter</span></summary>
+            <div class="detail-body"><table><tbody>
+              <tr><td><span class="method post">POST</span></td><td>/api/v1/ugc/send-otp/</td><td>Send mobile OTP.</td></tr>
+              <tr><td><span class="method post">POST</span></td><td>/api/v1/ugc/verify-otp/</td><td>Verify OTP.</td></tr>
+              <tr><td><span class="method post">POST</span></td><td>/api/v1/ugc/submit/</td><td>Create UGC submission. JWT required.</td></tr>
+              <tr><td><span class="method post">POST</span></td><td>/api/v1/ugc/upload-media/</td><td>Upload UGC image/video. JWT required.</td></tr>
+              <tr><td><span class="method get">GET</span></td><td>/api/v1/ugc/reporter/dashboard/</td><td>Reporter stats.</td></tr>
+              <tr><td><span class="method get">GET</span></td><td>/api/v1/ugc/reporter/submissions/</td><td>Own submissions with cursor pagination.</td></tr>
+            </tbody></table></div>
+          </details>
+          <details open>
+            <summary>Location Profile <span class="small">personalization</span></summary>
+            <div class="detail-body"><table><tbody>
+              <tr><td><span class="method get">GET</span></td><td>/api/v1/auth/locations/profile/</td><td>Current user's canonical home location.</td></tr>
+              <tr><td><span class="method patch">PATCH</span></td><td>/api/v1/auth/locations/profile/</td><td>Update user's state/district/subdistrict/village ID.</td></tr>
+              <tr><td><span class="method get">GET</span></td><td>/api/v1/auth/locations/followed/</td><td>Followed locations.</td></tr>
+              <tr><td><span class="method post">POST</span></td><td>/api/v1/auth/locations/followed/</td><td>Follow location.</td></tr>
+              <tr><td><span class="method get">GET</span></td><td>/api/v1/auth/locations/guest/</td><td>Guest location profile.</td></tr>
+              <tr><td><span class="method patch">PATCH</span></td><td>/api/v1/auth/locations/guest/</td><td>Set guest location.</td></tr>
+            </tbody></table></div>
+          </details>
+          <details>
+            <summary>Notifications <span class="small">inbox and subscriptions</span></summary>
+            <div class="detail-body"><table><tbody>
+              <tr><td><span class="method get">GET</span></td><td>/api/v1/notifications/preferences/</td><td>User notification preferences.</td></tr>
+              <tr><td><span class="method patch">PATCH</span></td><td>/api/v1/notifications/preferences/</td><td>Update quiet hours, caps, category flags.</td></tr>
+              <tr><td><span class="method get">GET</span></td><td>/api/v1/notifications/subscriptions/</td><td>List subscriptions.</td></tr>
+              <tr><td><span class="method post">POST</span></td><td>/api/v1/notifications/subscriptions/</td><td>Create/reactivate subscription.</td></tr>
+              <tr><td><span class="method get">GET</span></td><td>/api/v1/notifications/inbox/</td><td>User inbox.</td></tr>
+              <tr><td><span class="method post">POST</span></td><td>/api/v1/notifications/inbox/{id}/read/</td><td>Mark notification read.</td></tr>
+            </tbody></table></div>
+          </details>
+          <details>
+            <summary>Analytics Events <span class="small">non-blocking</span></summary>
+            <div class="detail-body"><table><tbody>
+              <tr><td><span class="method post">POST</span></td><td>/api/v1/analytics/events/</td><td>Send impressions, opens, scroll, shares, search, feed refresh, recommendations, and notification events.</td></tr>
+              <tr><td><span class="method post">POST</span></td><td>/api/v1/ads/event/</td><td>Send ad impression/click/viewability/skip/hide events.</td></tr>
+              <tr><td><span class="method post">POST</span></td><td>/api/v1/polls/{id}/vote/</td><td>Public poll vote.</td></tr>
+            </tbody></table></div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <section id="admin-apis">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="tag">Admin</span>
+            <h2>Admin and Editorial APIs</h2>
+            <p>Admin APIs require staff/admin JWT or Django admin permissions depending on endpoint.</p>
+          </div>
+        </div>
+        <table>
+          <thead><tr><th>Area</th><th>Endpoints</th><th>Purpose</th></tr></thead>
+          <tbody>
+            <tr><td>Articles</td><td>/api/v1/articles/admin/</td><td>Create, update, delete, publish articles with optional canonical locations and thumbnail upload/url support.</td></tr>
+            <tr><td>Article Comments</td><td>/admin/api/articles/comments/</td><td>Admin-only comment moderation list, detail, publish, hold, reject, hide, restore, and reports list. Not for consumer Flutter.</td></tr>
+            <tr><td>UGC</td><td>/admin/api/ugc/queue/</td><td>Moderation queue, detail, approve, reject, flag, OTP delivery audit.</td></tr>
+            <tr><td>Notifications</td><td>/api/v1/notifications/send/</td><td>Create/send/schedule push notifications with canonical targeting and target preview.</td></tr>
+            <tr><td>Analytics</td><td>/admin/api/analytics/editorial/*</td><td>Editorial overview, location/category analytics, trends, ranking debug, notification/search/feed/recommendation analytics.</td></tr>
+            <tr><td>Ads</td><td>/api/v1/ads/admin/*</td><td>Inventory, areas, pricing, bookings, and decision intelligence.</td></tr>
+            <tr><td>Locations</td><td>/admin/locations/*</td><td>Manage State, District, Subdistrict, Village, aliases, and import batches.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="docs">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="tag">Handover Documents</span>
+            <h2>Frontend and Admin Integration Docs</h2>
+            <p>Use these repository documents as the source of truth for client and admin portal integration.</p>
+          </div>
+        </div>
+        <div class="grid-3">
+          <div class="card">
+            <h3>Article Engagement</h3>
+            <p>Consumer Flutter handover for article reactions, comments, replies, reports, moderation states, and client behaviour.</p>
+            <ul>
+              <li><code>docs/frontend/ARTICLE_ENGAGEMENT_HANDOVER.md</code></li>
+            </ul>
+          </div>
+          <div class="card">
+            <h3>Admin Comment Moderation</h3>
+            <p>Admin portal handover for comment moderation APIs, state machine, reports list, counter semantics, and hard-delete safety.</p>
+            <ul>
+              <li><code>docs/admin/ARTICLE_COMMENT_MODERATION_API_HANDOVER.md</code></li>
+            </ul>
+          </div>
+          <div class="card">
+            <h3>Full API Contract</h3>
+            <p>Project-wide API reference and Postman assets for broader backend integration testing.</p>
+            <ul>
+              <li><code>fullprojectapidocument.md</code></li>
+              <li><code>docs/postman/</code></li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="ops">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="tag">Operations</span>
+            <h2>Deploy and Data Commands</h2>
+            <p>Run these carefully in production. Always dry-run location backfills first.</p>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Location Import</h3>
+            <ul>
+              <li><code>python scripts/transform_lgd.py --input-dir datasets/raw/lgd/2026-07 --output datasets/generated/varadhi_locations.csv --report datasets/generated/varadhi_locations_report.json</code></li>
+              <li><code>python manage.py import_locations datasets/generated/varadhi_locations.csv --source-name lgd-2026-07 --dry-run</code></li>
+              <li><code>python manage.py import_locations datasets/generated/varadhi_locations.csv --source-name lgd-2026-07</code></li>
+            </ul>
+          </div>
+          <div class="card">
+            <h3>Backfills</h3>
+            <ul>
+              <li><code>python manage.py backfill_article_locations --dry-run --only-unresolved --report reports/article_location_backfill</code></li>
+              <li><code>python manage.py backfill_ugc_locations --dry-run --only-unresolved --report reports/ugc_location_backfill.json</code></li>
+              <li>After review, rerun without <code>--dry-run</code>.</li>
+            </ul>
+          </div>
+          <div class="card">
+            <h3>Validation</h3>
+            <ul>
+              <li><code>python manage.py check --settings ci.test_settings</code></li>
+              <li><code>python manage.py spectacular --file openapi-schema.yml --settings ci.test_settings</code></li>
+              <li><code>pytest -q</code></li>
+            </ul>
+          </div>
+          <div class="card">
+            <h3>Celery Required</h3>
+            <p>Celery worker and beat are required for OTP, media processing, notifications, analytics aggregation, live trends, and interest profile rebuilds.</p>
+          </div>
+        </div>
+        <div class="note" style="margin-top: 14px;">
+          Production note: keep CORS restricted before launch. Temporary wildcard CORS is okay only for frontend testing and should be disabled before client release.
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      VARADHI Backend API Portal. Public reads before login, protected writes after JWT, admin operations through staff/admin access.
+    </div>
+  </footer>
+</body>
+</html>

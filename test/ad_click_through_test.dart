@@ -42,21 +42,13 @@ void main() {
           reason: 'that guard is what silently dropped valid clicks');
     });
 
-    test('it attempts the launch and falls back in-app', () {
-      expect(body, contains('LaunchMode.externalApplication'));
-      expect(body, contains('LaunchMode.inAppBrowserView'));
-    });
-
-    test('a failure is logged rather than discarded', () {
-      expect(body, contains('could not open'));
-    });
-
-    test('an empty destination still does nothing, by design', () {
-      expect(card, contains('if (widget.ad.destinationUrl.isEmpty) return;'));
-    });
-
-    test('the click is still recorded for reporting', () {
-      expect(card, contains('recordClick'));
+    test('the card delegates to the shared bound click path', () {
+      expect(body, contains('.openAd(widget.ad'));
+      expect(card, isNot(contains('launchUrl(')));
+      expect(card, isNot(contains('recordClick(')));
+      final manager = File('lib/services/ad_manager.dart').readAsStringSync();
+      expect(manager, contains('AdExposureTracker.instance.click(ad)'));
+      expect(manager, contains('LaunchMode.externalApplication'));
     });
   });
 }

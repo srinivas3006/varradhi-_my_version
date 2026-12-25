@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:visibility_detector/visibility_detector.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vaaradhi/core/feed/ugc_feed_freshness.dart';
 import 'package:vaaradhi/core/network/dio_client.dart';
@@ -130,6 +131,13 @@ void main() {
   });
 
   group('the Citizen News list', () {
+    setUp(() {
+      final detector = VisibilityDetectorController.instance;
+      final previous = detector.updateInterval;
+      detector.updateInterval = Duration.zero;
+      addTearDown(() => detector.updateInterval = previous);
+    });
+
     // The request goes through both the widget test clock (interceptors) and
     // real time (Dio's response stream), so turn each in several rounds.
     Future<void> settle(WidgetTester t) async {

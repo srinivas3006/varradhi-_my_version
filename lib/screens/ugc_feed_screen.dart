@@ -1,12 +1,10 @@
+import '../core/ads/ad_opportunity.dart';
+import '../core/ads/ad_host_capabilities.dart';
+import '../widgets/ads/indexed_ad_boundary.dart';
 import 'package:flutter/material.dart';
-import '../core/ads/ad_insertion.dart';
-import '../core/ads/ad_placement.dart';
-import '../core/ads/zone_ads.dart';
 import '../core/feed/ugc_feed_freshness.dart';
 import '../core/network/api_response.dart';
-import '../models/ad_banner.dart';
 import '../models/news_article.dart';
-import '../widgets/ads/unified_ad_widget.dart';
 import '../state/app_state.dart';
 import '../widgets/article_media_carousel.dart';
 import '../localization/app_translations.dart';
@@ -66,14 +64,10 @@ class _UgcFeedScreenState extends State<UgcFeedScreen>
   final ScrollController _scrollController = ScrollController();
 
   /// `ugc_feed` zone ads, placed between posts.
-  List<AdBanner> _zoneAds = const [];
 
+  final _adOpportunities = AdOpportunity(AdHostCapabilities.ugc);
   Future<void> _loadZoneAds() async {
-    final generation = _generation;
-    final ads = await ZoneAds.load(AdPlacement.ugcFeed);
-    if (mounted && generation == _generation) {
-      setState(() => _zoneAds = ads);
-    }
+    _adOpportunities.reset();
   }
 
   @override
@@ -183,18 +177,14 @@ class _UgcFeedScreenState extends State<UgcFeedScreen>
     WidgetsBinding.instance.removeObserver(this);
     UgcFeedFreshness.published.removeListener(_onPublished);
     _scrollController.dispose();
+    _adOpportunities.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     // At least 5 posts apart.
-    final adAfter = adSlotsAfter<NewsArticle>(
-      contentItems: _reports,
-      eligibleAds: _zoneAds,
-      placementZone: AdPlacement.ugcFeed,
-      policy: AdFrequencyPolicy.ugcFeed,
-    );
+
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
@@ -278,23 +268,16 @@ class _UgcFeedScreenState extends State<UgcFeedScreen>
                         );
                       }
                       final report = _reports[index];
-                      final ad = adAfter[index];
-                      if (ad == null) return _UgcReportCard(report: report);
-                      return Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          _UgcReportCard(report: report),
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
-                            child: UnifiedAdWidget(
-                              key: ValueKey('ugc_ad_${ad.id}_$index'),
-                              ad: ad,
-                              placementZone: AdPlacement.ugcFeed,
-                              exposureKey: 'ugc_feed_${ad.id}_$index',
-                            ),
-                          ),
-                        ],
-                      );
+                      return IndexedAdBoundary(
+                          key: ValueKey(
+                              'ugc_boundary_${_generation}_${report.id}'),
+                          controller: _adOpportunities,
+                          requestEnabled: !_isLoading,
+                          index: index + 1,
+                          total: _reports.length,
+                          language: report.language,
+                          category: report.category,
+                          child: UgcReportCard(report: report));
                     },
                   ),
       ),
@@ -302,10 +285,10 @@ class _UgcFeedScreenState extends State<UgcFeedScreen>
   }
 }
 
-class _UgcReportCard extends StatelessWidget {
+class UgcReportCard extends StatelessWidget {
   final NewsArticle report;
 
-  const _UgcReportCard({required this.report});
+  const UgcReportCard({super.key,required this.report});
 
   @override
   Widget build(BuildContext context) {

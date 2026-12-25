@@ -1,7 +1,7 @@
 name: vaaradhi
 description: VAARADHI news, video, local updates, ads, and citizen journalism mobile app.
 publish_to: 'none'
-version: 1.8.6+25
+version: 1.8.7+27
 
 environment:
   sdk: '>=3.0.0 <4.0.0'
@@ -14,6 +14,7 @@ dependencies:
   shared_preferences: ^2.5.5
   share_plus: ^13.2.0
   path_provider: ^2.1.6
+  package_info_plus: ^10.2.0
   screenshot: ^3.0.0
   cached_network_image: ^3.4.1
   flutter_cache_manager: ^3.4.1
@@ -31,6 +32,8 @@ dependencies:
   timeago: ^3.7.1
   image_picker: ^1.2.3
   shimmer: ^3.0.0
+  crypto: ^3.0.7
+  uuid: ^4.5.3
   flutter_secure_storage: ^10.3.1
   visibility_detector: ^0.4.0+2
   provider: ^6.1.5+1
@@ -43,7 +46,9 @@ dependencies:
   firebase_auth: ^6.7.0
   youtube_player_iframe: ^6.0.2
   flutter_widget_from_html_core: ^0.17.4
+  html: ^0.15.6
   in_app_update: ^5.0.0
+  in_app_review: ^2.0.12
 
 dev_dependencies:
   flutter_test:
@@ -61,6 +66,8 @@ flutter_launcher_icons:
 
 flutter:
   uses-material-design: true
+  shaders:
+    - shaders/arc_flex.frag
   assets:
     - assets/images/
     # Ramabhadra (headlines) and Mandali (story text), bundled so every

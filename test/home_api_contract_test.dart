@@ -6,12 +6,14 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:visibility_detector/visibility_detector.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vaaradhi/core/navigation/app_navigator.dart';
 import 'package:vaaradhi/core/network/dio_client.dart';
 import 'package:vaaradhi/repositories/ad_repository.dart';
 import 'package:vaaradhi/repositories/home_feed_repository.dart';
 import 'package:vaaradhi/screens/home_screen.dart';
+import 'package:vaaradhi/services/news_connection.dart';
 import 'package:vaaradhi/state/app_state.dart';
 
 /// Records every request and answers by path.
@@ -37,6 +39,13 @@ class _Api implements HttpClientAdapter {
   void close({bool force = false}) {}
 
   List<String> get paths => requests.map((r) => r.path).toList();
+
+  int get stripDecisions => requests
+      .where((r) =>
+          r.path == '/api/v1/ads/decision/' &&
+          r.data is Map &&
+          r.data['slot'] == 'home_breaking_strip')
+      .length;
 }
 
 Dio _dio(_Api a) =>
@@ -89,6 +98,15 @@ void main() {
 
   tearDown(() => AppState.instance.hasValidLocation = false);
   setUp(() {
+    final visibility = VisibilityDetectorController.instance;
+    final previous = visibility.updateInterval;
+    visibility.updateInterval = Duration.zero;
+    final device = AppState.instance.deviceId;
+    AppState.instance.deviceId = 'home-contract-fixture';
+    addTearDown(() {
+      visibility.updateInterval = previous;
+      AppState.instance.deviceId = device;
+    });
     // A reader who has chosen a place: feeds carry it (backend contract).
     AppState.instance.hasValidLocation = true;
     SharedPreferences.setMockInitialValues({});
@@ -113,9 +131,9 @@ void main() {
       expect(count('/api/v1/feed/home/'), 1);
       expect(count('/api/v1/feed/'), 1);
       expect(count('/api/v1/categories/'), 1);
-      expect(count('/api/v1/ads/'), 1,
-          reason: 'inline, strip and bottom sticky share one response');
-      expect(count('/api/v1/polls/'), 1);
+      expect(api.stripDecisions, 1, reason: 'one fallback strip decision');
+      expect(paths.where((p) => Uri.parse(p).path == '/api/v1/polls/'),
+          hasLength(1));
       expect(count('/api/v1/posters/'), 1);
       expect(count('/api/v1/articles/video-feed/'), 1);
       expect(count('/api/v1/quotes/random/'), 1);
@@ -152,6 +170,44 @@ void main() {
     });
   });
 
+  testWidgets('saved Home survives offline restart and reconnect updates it',
+      (tester) async {
+    final dio = ApiClient.instance.dio;
+    final original = dio.httpClientAdapter;
+    final network = NewsConnection.online.value;
+    addTearDown(() {
+      dio.httpClientAdapter = original;
+      NewsConnection.online.value = network;
+    });
+    dio.httpClientAdapter = _Api(_everything);
+    await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+    await tester.pumpAndSettle(const Duration(seconds: 1));
+    expect(find.text('T l1'), findsWidgets);
+    await tester.pumpWidget(const SizedBox());
+    HomeFeedRepository.instance.resetForTesting();
+    NewsConnection.online.value = false;
+    dio.httpClientAdapter = _Api((r) {
+      if (r.path.startsWith('/api/v1/feed/')) {
+        return (503, {'detail': 'offline'});
+      }
+      return _everything(r);
+    });
+    await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+    for (var i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 200));
+    }
+    expect(find.text('T l1'), findsWidgets);
+    expect(find.byKey(const Key('home_offline_notice')), findsOneWidget);
+    dio.httpClientAdapter = _Api((r) => r.path == '/api/v1/feed/home/'
+        ? (200, _home(['p3'], ['new']))
+        : _everything(r));
+    NewsConnection.online.value = true;
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle(const Duration(seconds: 1));
+    expect(find.text('T new'), findsWidgets);
+    expect(find.byKey(const Key('home_offline_notice')), findsNothing);
+  });
+
   testWidgets('pull-to-refresh reloads both feeds and keeps content up',
       (tester) async {
     final api = _Api(_everything);
@@ -176,7 +232,7 @@ void main() {
 
     expect(count('/api/v1/feed/home/'), 2, reason: 'forced, not the cache');
     expect(count('/api/v1/feed/'), 2, reason: 'cursor reset, first page');
-    expect(count('/api/v1/ads/'), 2, reason: 'still one per load');
+    expect(api.stripDecisions, 2, reason: 'one fallback strip per load');
     expect(find.text('T l1'), findsWidgets);
   });
 
@@ -509,8 +565,7 @@ void main() {
     await tester.tap(find.text('క్రీడలు').first);
     await tester.pumpAndSettle(const Duration(seconds: 1));
 
-    final latest =
-        api.requests.lastWhere((r) => r.path == '/api/v1/feed/');
+    final latest = api.requests.lastWhere((r) => r.path == '/api/v1/feed/');
     expect(latest.queryParameters['category'], 'sports');
     // Only the category's stories: the rails and hero step aside.
     expect(find.byKey(const PageStorageKey('home_for_you_rail')), findsNothing);

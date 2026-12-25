@@ -190,9 +190,20 @@ class UgcPhoneVerificationController extends ChangeNotifier {
 
   /// Sends the OTP to [mobile] via the active mode.
   Future<void> sendCode() async {
-    if (isBusy) return;
+    if (!canResend) return;
     // Ask the backend first: an account already verified needs no OTP.
-    if (!_existingChecked && await checkExistingVerification()) return;
+    if (!_existingChecked) {
+      busy = UgcVerifyBusy.checkingExisting;
+      _notify();
+      try {
+        if (await checkExistingVerification() || _disposed) return;
+      } finally {
+        if (busy == UgcVerifyBusy.checkingExisting) {
+          busy = UgcVerifyBusy.none;
+          _notify();
+        }
+      }
+    }
     final normalized = IndianMobile.normalize(mobile);
     if (normalized == null) {
       _setError(
@@ -234,8 +245,10 @@ class UgcPhoneVerificationController extends ChangeNotifier {
   /// Back to the number field (e.g. "Change number").
   void editNumber() {
     if (isBusy) return;
-    _resendTimer?.cancel();
-    resendSecondsLeft = 0;
+    if (errorKind != UgcErrorKind.rateLimited) {
+      _resendTimer?.cancel();
+      resendSecondsLeft = 0;
+    }
     _verificationId = null;
     _resendToken = null;
     canRetryLink = false;
@@ -258,8 +271,8 @@ class UgcPhoneVerificationController extends ChangeNotifier {
   }
 
   Future<void> _sendFirebaseOtp() async {
-    _gateway.setLanguageCode(
-        AppState.instance.language == 'Telugu' ? 'te' : 'en');
+    _gateway
+        .setLanguageCode(AppState.instance.language == 'Telugu' ? 'te' : 'en');
     try {
       await _gateway.verifyPhoneNumber(
         phoneNumber: IndianMobile.toE164(mobile),
@@ -439,8 +452,8 @@ class UgcPhoneVerificationController extends ChangeNotifier {
         }
         // Firebase user is still signed in: keep the OTP screen and let the
         // reporter retry the bridge call.
-        throw UgcApiError(UgcErrorKind.server,
-            'Backend did not confirm the verification.');
+        throw UgcApiError(
+            UgcErrorKind.server, 'Backend did not confirm the verification.');
       }
       // Backend's mobile wins: it is what UGC submit will be checked against.
       await _complete(backendMobile);
@@ -486,7 +499,8 @@ class UgcPhoneVerificationController extends ChangeNotifier {
   // --- Error handling ------------------------------------------------------
 
   void _handleFirebaseError(FirebaseAuthException e) {
-    debugPrint('[UgcVerify] Firebase error ${e.code}: ${LogSafe.scrub(e.message)}');
+    debugPrint(
+        '[UgcVerify] Firebase error ${e.code}: ${LogSafe.scrub(e.message)}');
     switch (e.code) {
       case 'invalid-phone-number':
         _restart(
@@ -550,7 +564,8 @@ class UgcPhoneVerificationController extends ChangeNotifier {
         // The code goes to the log for support (CONFIGURATION_NOT_FOUND =
         // Authentication never set up, BILLING_NOT_ENABLED = no Blaze plan,
         // app-not-authorized = missing SHA) — never to the reader's screen.
-        debugPrint('[UgcVerify] Firebase send failed: ${firebaseErrorDetail(e)}');
+        debugPrint(
+            '[UgcVerify] Firebase send failed: ${firebaseErrorDetail(e)}');
         if (mode == UgcVerifyMode.firebase && isFirebaseSetupError(e)) {
           // A project/console problem: no retry on this phone will help.
           // Send the OTP by backend SMS straight away instead of asking the
@@ -611,7 +626,21 @@ class UgcPhoneVerificationController extends ChangeNotifier {
   }
 
   void _handleBackendError(UgcApiError e, {bool afterFirebaseSignIn = false}) {
-    debugPrint('[UgcVerify] backend error ${e.kind}: ${LogSafe.scrub(e.message)}');
+    if (e.kind == UgcErrorKind.rateLimited) {
+      _startResendTimer(e.retrySeconds ?? 60);
+      _setError(
+          e.kind,
+          _t('OTP కోసం కొద్దిసేపు వేచి ఉండండి.',
+              'Please wait before requesting another OTP.'));
+      return;
+    }
+    if (e.kind == UgcErrorKind.server && mode == UgcVerifyMode.backendSms) {
+      _setError(
+          e.kind,
+          _t('OTP సేవ తాత్కాలికంగా అందుబాటులో లేదు. తర్వాత మళ్లీ ప్రయత్నించండి.',
+              'OTP service is temporarily unavailable. Please try again later.'));
+      return;
+    }
     switch (e.kind) {
       case UgcErrorKind.invalidFirebaseToken:
         unawaited(_gateway.signOut());
@@ -703,9 +732,9 @@ class UgcPhoneVerificationController extends ChangeNotifier {
 
   // --- Plumbing -----------------------------------------------------------
 
-  void _startResendTimer() {
+  void _startResendTimer([int? seconds]) {
     _resendTimer?.cancel();
-    resendSecondsLeft = resendCooldown.inSeconds;
+    resendSecondsLeft = seconds ?? resendCooldown.inSeconds;
     if (resendSecondsLeft <= 0) return;
     _resendTimer = Timer.periodic(const Duration(seconds: 1), (t) {
       if (_disposed) {

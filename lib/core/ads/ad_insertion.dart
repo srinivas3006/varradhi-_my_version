@@ -130,7 +130,7 @@ List<FeedPresentationItem<T>> insertAdsIntoFeed<T>({
   final ads = eligibleAds
       .where((ad) =>
           ad.id.isNotEmpty &&
-          ids.add(ad.id) &&
+          ids.add(ad.offerKey) &&
           _sameZone(ad.placementZone, zone) &&
           AdTypeResolver.isSupported(ad) &&
           AdPlacement.supports(zone, ad) &&
@@ -148,11 +148,15 @@ List<FeedPresentationItem<T>> insertAdsIntoFeed<T>({
   AdBanner? nextAd() {
     for (var tries = 0; tries < ads.length; tries++) {
       final ad = ads[(adIndex + tries) % ads.length];
-      final repeats = shown[ad.id] ?? 0;
+      final repeats = shown[ad.offerKey] ?? 0;
+      if (ad.trackingVersion == 2 && repeats > 0) {
+        continue;
+      }
       final capped =
           policy.maxRepeatsPerAd != null && repeats >= policy.maxRepeatsPerAd!;
       // Never the same creative twice in a row when there is another.
-      final sameAsLast = ad.id == lastAdId && ads.length > 1;
+      final sameAsLast =
+          ad.trackingVersion != 2 && ad.id == lastAdId && ads.length > 1;
       if (!capped && !sameAsLast) {
         adIndex = (adIndex + tries) % ads.length;
         return ad;
@@ -167,20 +171,41 @@ List<FeedPresentationItem<T>> insertAdsIntoFeed<T>({
     result.add(
         FeedPresentationItem<T>.content(content, stableKey: 'content_$key'));
     count++;
-    if (ads.isEmpty) continue;
-    if (index + 1 < policy.firstAfter) continue;
+    if (ads.isEmpty) {
+      continue;
+    }
+    if (index + 1 < policy.firstAfter) {
+      continue;
+    }
     if (policy.maxAdsPerList != null && placed >= policy.maxAdsPerList!) {
       continue;
     }
     final ad = nextAd();
-    if (ad == null) continue; // every ad has used up its repeats
-    final configured = overrideFrequency ?? ad.displayFrequency;
-    var interval = configured > 0 ? configured : 5;
-    if (interval < policy.minGap) interval = policy.minGap;
-    if (count < interval) continue;
-    result.add(
-        FeedPresentationItem<T>.ad(ad, stableKey: 'ad_${ad.id}_after_$key'));
-    shown[ad.id] = (shown[ad.id] ?? 0) + 1;
+    if (ad == null) {
+      continue;
+    } // every ad has used up its repeats
+    if (ad.trackingVersion == 2 && !ad.isFresh()) {
+      continue;
+    }
+    if (ad.decisionContentIndex != null) {
+      if (index + 1 != ad.decisionContentIndex) {
+        continue;
+      }
+    } else {
+      final configured = overrideFrequency ?? ad.displayFrequency;
+      var interval = configured > 0 ? configured : 5;
+      if (ad.trackingVersion != 2 && interval < policy.minGap) {
+        interval = policy.minGap;
+      }
+      if (ad.trackingVersion == 2
+          ? (index + 1) % interval != 0
+          : count < interval) {
+        continue;
+      }
+    }
+    result.add(FeedPresentationItem<T>.ad(ad,
+        stableKey: 'ad_${ad.offerKey}_after_$key'));
+    shown[ad.offerKey] = (shown[ad.offerKey] ?? 0) + 1;
     lastAdId = ad.id;
     placed++;
     adIndex++;

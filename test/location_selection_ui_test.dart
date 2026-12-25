@@ -9,8 +9,13 @@ class FakeLocationRepository extends LocationRepository {
   @override
   Future<List<LocationNode>> states({int pageSize = 50}) async {
     return [
-      const LocationNode(id: '1', nameEn: 'Telangana', nameTe: 'తెలంగాణ', slug: 'telangana'),
-      const LocationNode(id: '2', nameEn: 'Andhra Pradesh', nameTe: 'ఆంధ్రప్రదేశ్', slug: 'andhra-pradesh'),
+      const LocationNode(
+          id: '1', nameEn: 'Telangana', nameTe: 'తెలంగాణ', slug: 'telangana'),
+      const LocationNode(
+          id: '2',
+          nameEn: 'Andhra Pradesh',
+          nameTe: 'ఆంధ్రప్రదేశ్',
+          slug: 'andhra-pradesh'),
     ];
   }
 
@@ -21,14 +26,21 @@ class FakeLocationRepository extends LocationRepository {
     int pageSize = 100,
   }) async {
     return [
-      const LocationNode(id: 'd1', nameEn: 'Adilabad', nameTe: 'ఆదిలాబాద్', slug: 'adilabad'),
-      const LocationNode(id: 'd2', nameEn: 'Hyderabad', nameTe: 'హైదరాబాద్', slug: 'hyderabad'),
+      const LocationNode(
+          id: 'd1', nameEn: 'Adilabad', nameTe: 'ఆదిలాబాద్', slug: 'adilabad'),
+      const LocationNode(
+          id: 'd2',
+          nameEn: 'Hyderabad',
+          nameTe: 'హైదరాబాద్',
+          slug: 'hyderabad'),
     ];
   }
 }
 
 void main() {
-  testWidgets('LocationSelectionScreen renders Telugu names and brand color theme', (tester) async {
+  testWidgets(
+      'LocationSelectionScreen renders Telugu names and brand color theme',
+      (tester) async {
     final fakeRepo = FakeLocationRepository();
 
     await tester.pumpWidget(
@@ -45,13 +57,18 @@ void main() {
 
     // Verify GPS Button text in Telugu and primary background color
     expect(find.text('నా ప్రస్తుత ప్రాంతాన్ని ఉపయోగించండి'), findsOneWidget);
-    final elevatedBtn = tester.widget<ElevatedButton>(find.byType(ElevatedButton));
+    final elevatedBtn =
+        tester.widget<ElevatedButton>(find.byType(ElevatedButton));
     expect(elevatedBtn.style?.backgroundColor?.resolve({}), AppColors.primary);
 
     // Verify Search Hint in Telugu
     expect(find.text('గ్రామం లేదా మండలం పేరుతో వెతకండి...'), findsOneWidget);
 
-    // Verify Section header shows "తెలంగాణ లోని జిల్లాలు" (auto-loaded from current state)
+    // Fresh installations must choose the state first.
+    expect(find.text('రాష్ట్రాన్ని ఎంచుకోండి'), findsOneWidget);
+    await tester.tap(find.text('తెలంగాణ'));
+    await tester.pumpAndSettle();
+    // Verify Section header shows "తెలంగాణ లోని జిల్లాలు" (after explicit state selection)
     expect(find.text('తెలంగాణ లోని జిల్లాలు'), findsOneWidget);
 
     // Verify primary titles are in Telugu

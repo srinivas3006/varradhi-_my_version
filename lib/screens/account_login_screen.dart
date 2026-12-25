@@ -1,3 +1,6 @@
+import '../services/location_confirmation_service.dart';
+import 'dart:async';
+import '../services/notification_service.dart';
 import 'package:flutter/material.dart';
 import 'package:dio/dio.dart';
 import '../state/app_state.dart';
@@ -52,14 +55,10 @@ class _AccountLoginScreenState extends State<AccountLoginScreen> {
         throw Exception('No access token returned');
       }
 
-      // Persist tokens securely
-      await AppState.instance
-          .setAuthToken(token, refresh: data['refresh'] as String?);
       final sessionId =
           data['session_id']?.toString() ?? data['session']?['id']?.toString();
-      if (sessionId != null && sessionId.isNotEmpty) {
-        await AppState.instance.setSessionId(sessionId);
-      }
+      await AppState.instance.setAuthToken(token,
+          refresh: data['refresh'] as String?, session: sessionId);
       final secret = data['installation_secret']?.toString() ??
           (data['data'] is Map
               ? data['data']['installation_secret']?.toString()
@@ -69,27 +68,22 @@ class _AccountLoginScreenState extends State<AccountLoginScreen> {
       }
 
       final user = data['user'] as Map<String, dynamic>?;
+      AppState.instance.userId = user?['id']?.toString();
       AppState.instance.accountLogin(
         username: user?['full_name'] ?? user?['username'] ?? 'User',
       );
 
       // Refresh server-side roles (admin/contributor/tokens)
+      unawaited(NotificationService.instance
+          .recoverPush(requiredByServer: data['push_sync_required'] == true));
       await AppState.instance.refreshRolesFromServer();
-
-      // Handoff guest device token to logged-in user (Backend Flow 2)
-      if (AppState.instance.fcmToken != null) {
-        try {
-          await ApiService.instance.handoffDeviceToken(
-            sessionId: sessionId,
-            fcmToken: AppState.instance.fcmToken,
-            installationSecret: AppState.instance.installationSecret,
-          );
-        } catch (_) {}
-      }
 
       // Sync user location
       try {
-        await ApiService.instance.syncUserLocation();
+        await ApiService.instance.restoreHomeLocation();
+        if (mounted && AppState.instance.isLoggedIn) {
+          await LocationConfirmationService.offer(context);
+        }
       } catch (_) {}
 
       if (!mounted) return;

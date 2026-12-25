@@ -42,22 +42,38 @@ import '../models/app_notification.dart';
 import '../theme/app_theme.dart';
 import '../widgets/in_app_news_pill.dart';
 import 'api_service.dart';
+import 'notification_receipts.dart';
+import 'news_connection.dart';
 
 @pragma('vm:entry-point')
 Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   if (!kIsWeb) {
     await Firebase.initializeApp();
   }
-  if (kDebugMode) {
-    debugPrint('Handling background notification');
-  }
+  await NotificationReceipts(background: true)
+      .enqueue(message.data['receipt_token'], 'received');
 }
 
-class NotificationService {
+class NotificationService with WidgetsBindingObserver {
   NotificationService._();
   static final NotificationService instance = NotificationService._();
 
+  static bool _backgroundRegistered = false;
+  static void registerBackgroundHandler() {
+    if (_backgroundRegistered || kIsWeb) return;
+    FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
+    _backgroundRegistered = true;
+  }
+
   bool _initialized = false;
+  bool _observing = false;
+  Future<void>? _starting;
+  StreamSubscription<RemoteMessage>? _opened;
+  StreamSubscription<String>? _rotation;
+  StreamSubscription<RemoteMessage>? _foreground;
+  AuthorizationStatus? _permissionStatus;
+  bool _permissionInFlight = false;
+  bool _permissionDue = false;
   bool _permissionRequested = false;
   GlobalKey<NavigatorState>? _navigatorKey;
   GlobalKey<ScaffoldMessengerState>? _messengerKey;
@@ -141,7 +157,12 @@ class NotificationService {
           await messaging.getToken().timeout(const Duration(seconds: 10));
       if (token != null && token.isNotEmpty) {
         AppState.instance.fcmToken = token;
-        await ApiService.instance.updateFcmToken(token);
+        if (!AppState.instance.isLoggedIn && tellBackend) {
+          await ApiService.instance
+              .registerGuestDevice(fcmToken: token, changePreference: true);
+        } else {
+          await ApiService.instance.updateFcmToken(token);
+        }
       }
       // Turned on before the app ever asked for the permission.
       unawaited(requestPermissionAfterArticlesLoaded());
@@ -171,7 +192,7 @@ class NotificationService {
           debugPrint('[Notifications] tap on local notification');
           unawaited(_handleTap(data));
         } catch (e) {
-          debugPrint('[Notifications] could not parse tap payload: $e');
+          debugPrint('[Notifications] could not parse tap payload');
         }
       },
     );
@@ -199,7 +220,7 @@ class NotificationService {
         }
       }
     } catch (e) {
-      debugPrint('[Notifications] could not read launch details: $e');
+      debugPrint('[Notifications] could not read launch details');
     }
   }
 
@@ -251,7 +272,8 @@ class NotificationService {
   /// the same notification_id is already there), marked read, then the
   /// server inbox is merged in for the authoritative copy and its row id.
   Future<void> _recordInInbox(RemoteMessage message) async {
-    final data = Map<String, dynamic>.from(message.data);
+    final data = Map<String, dynamic>.from(message.data)
+      ..remove('receipt_token');
     await AppState.instance.recordPushNotification(
       data: data,
       title: realTitle(message),
@@ -262,9 +284,6 @@ class NotificationService {
     final key = dedupeKey(message);
     AppState.instance.markNotificationReadByNotificationId(
         _clean(data['notification_id']).isNotEmpty ? key : 'push_$key');
-    if (AppState.instance.isLoggedIn) {
-      unawaited(AppState.instance.fetchNotifications());
-    }
   }
 
   Future<void> _showLocalNotification(
@@ -307,10 +326,26 @@ class NotificationService {
     GlobalKey<NavigatorState>? navigatorKey,
   }) async {
     if (kIsWeb || _initialized) return;
-    _initialized = true;
+    if (!_observing) {
+      _observing = true;
+      WidgetsBinding.instance.addObserver(this);
+      NewsConnection.online.addListener(_online);
+      unawaited(NotificationReceipts.instance.flush());
+      unawaited(ApiService.instance.restoreHomeLocation());
+    }
     _navigatorKey = navigatorKey;
     _messengerKey = messengerKey;
+    await _ensureFirebase();
+  }
 
+  Future<void> _ensureFirebase() {
+    if (_initialized) return Future.value();
+    return _starting ??= _startFirebase().whenComplete(() {
+      _starting = null;
+    });
+  }
+
+  Future<void> _startFirebase() async {
     try {
       // Each platform call is bounded separately so one slow step cannot eat
       // the whole startup budget and take the others down with it. main()
@@ -324,7 +359,7 @@ class NotificationService {
       } catch (e) {
         debugPrint('[Notifications] local notifications init failed: $e');
       }
-      FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
+      registerBackgroundHandler();
 
       final messaging = FirebaseMessaging.instance;
 
@@ -332,7 +367,8 @@ class NotificationService {
       // seconds without network: a tap must not wait on it.
       //
       // Background: the app was running and the reader tapped the tray.
-      FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage message) {
+      _opened ??=
+          FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage message) {
         if (kDebugMode) {
           debugPrint('App opened from notification');
         }
@@ -351,7 +387,7 @@ class NotificationService {
         unawaited(_recordInInbox(initialMessage));
         unawaited(_handleTap(Map<String, dynamic>.from(initialMessage.data)));
       }).catchError((Object e) {
-        debugPrint('[Notifications] could not read initial message: $e');
+        debugPrint('[Notifications] could not read initial message');
       }));
 
       // Notifications off: no token. Removed again in case the network was
@@ -359,67 +395,23 @@ class NotificationService {
       if (!AppState.instance.pushNotificationsEnabled) {
         unawaited(_applyPushSetting());
       }
-      // Acquire early FCM token so guest registration and login can send it immediately
-      try {
-        // Known to hang without network or Play Services. A missing token is
-        // recoverable — onTokenRefresh below still delivers one later.
-        final token = AppState.instance.pushNotificationsEnabled
-            ? await messaging.getToken().timeout(const Duration(seconds: 3))
-            : null;
-        if (kDebugMode) {
-          debugPrint('[Notifications] token acquired: ${token != null}');
-        }
-        if (token != null && token.isNotEmpty) {
-          AppState.instance.fcmToken = token;
-
-          // Register it the moment we have it. Storing the token locally was
-          // not enough: nothing sent it to the backend for a guest, so the
-          // device had no record to target and guests received nothing.
-          //
-          // Splash also calls registerGuestDevice, but it races this method —
-          // Firebase may not be initialised yet, getToken() throws, and that
-          // call silently returns null. Registering here is the point where
-          // the token is known to exist.
-          //
-          // updateFcmToken already picks the right contract: guest-device for
-          // a guest, token handoff for a signed-in reader.
-          unawaited(ApiService.instance.updateFcmToken(token).then((_) {
-            if (kDebugMode) {
-              debugPrint('[Notifications] token registered');
-            }
-          }).catchError((e) {
-            if (kDebugMode) {
-              debugPrint('[Notifications] token registration failed: $e');
-            }
-          }));
-        }
-      } catch (e) {
-        if (kDebugMode) {
-          debugPrint(
-              '[NotificationService] Early FCM token fetch deferred: $e');
-        }
-      }
-
-      // 1. Listen to token refreshes
-      messaging.onTokenRefresh.listen((newToken) {
+      _rotation ??= messaging.onTokenRefresh.listen((newToken) {
         if (!AppState.instance.pushNotificationsEnabled) return;
-        if (kDebugMode) {
-          debugPrint('[Notifications] token refreshed, re-registering');
-        }
+        if (newToken.trim().isEmpty) return;
+        _tokenRevision++;
+        _tokenRetry?.cancel();
+        _attempt = 0;
         AppState.instance.fcmToken = newToken;
-        ApiService.instance.updateFcmToken(newToken).then((_) {
-          if (kDebugMode) {
-            debugPrint('[Notifications] refreshed token registered');
-          }
-        }).catchError((e) {
-          if (kDebugMode) {
-            debugPrint('[Notifications] token registration failed: $e');
-          }
-        });
+        unawaited(AppState.instance.setPushPending(true));
+        unawaited(ApiService.instance.updateFcmToken(newToken));
       });
+      unawaited(recoverPush());
 
       // 2. Foreground notification handler (Deduplicate & show interactive banner)
-      FirebaseMessaging.onMessage.listen((RemoteMessage message) {
+      _foreground ??=
+          FirebaseMessaging.onMessage.listen((RemoteMessage message) {
+        unawaited(NotificationReceipts.instance
+            .enqueue(message.data['receipt_token'], 'received'));
         if (kDebugMode) {
           debugPrint('[Notifications] foreground message '
               'notification=${message.notification != null} '
@@ -461,15 +453,15 @@ class NotificationService {
 
         // Keep it in the in-app inbox — for guests too.
         unawaited(AppState.instance.recordPushNotification(
-          data: Map<String, dynamic>.from(data),
+          data: Map<String, dynamic>.from(data)..remove('receipt_token'),
           title: title,
           body: body,
           messageId: message.messageId,
           imageUrl: _pushImage(message),
         ));
 
-        final pushTarget =
-            NotificationDeepLinkResolver.resolveFromPayload(data);
+        final pushTarget = NotificationDeepLinkResolver.resolveFromPayload(
+            Map<String, dynamic>.from(data)..remove('receipt_token'));
         if (pushTarget.type == NotificationTargetType.ugc) {
           unawaited(AppState.instance.refreshReporterDashboard());
           UgcFeedFreshness.notifyPublished();
@@ -487,8 +479,107 @@ class NotificationService {
           );
         }
       });
+      _initialized = true;
+      unawaited(_refreshPermission());
+      if (_permissionDue) unawaited(requestPermissionAfterArticlesLoaded());
     } catch (e) {
       debugPrint('NotificationService early init error: $e');
+    }
+  }
+
+  Timer? _tokenRetry;
+  int _attempt = 0;
+  int _tokenRevision = 0;
+  int? _retryOwner;
+  DateTime? _lastCheck;
+  Future<String?>? _gettingToken;
+
+  Future<void> _refreshPermission() async {
+    try {
+      final status =
+          (await FirebaseMessaging.instance.getNotificationSettings())
+              .authorizationStatus;
+      final changed = _permissionStatus != null && _permissionStatus != status;
+      _permissionStatus = status;
+      if (changed &&
+          (status == AuthorizationStatus.authorized ||
+              status == AuthorizationStatus.provisional)) {
+        unawaited(recoverPush());
+      }
+    } catch (_) {}
+  }
+
+  void _online() {
+    if (NewsConnection.online.value == true) unawaited(_recoverLifecycle(true));
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) unawaited(_recoverLifecycle(false));
+  }
+
+  Future<void> _recoverLifecycle(bool online) async {
+    final app = AppState.instance;
+    unawaited(NotificationReceipts.instance.flush());
+    if (app.revocationPending) await app.retryRevocations();
+    if (!_initialized) {
+      await _ensureFirebase();
+      return;
+    }
+    unawaited(_refreshPermission());
+    if (online ||
+        app.pendingDeviceTokenSync ||
+        app.guestLocationPending ||
+        _lastCheck == null ||
+        DateTime.now().difference(_lastCheck!) >= const Duration(minutes: 15)) {
+      await recoverPush();
+    }
+  }
+
+  Future<void> recoverPush({bool requiredByServer = false}) async {
+    final app = AppState.instance;
+    if (kIsWeb || !app.pushNotificationsEnabled || app.loggingOut) return;
+    final epoch = app.accountEpoch;
+    if (_retryOwner != epoch) {
+      _retryOwner = epoch;
+      _attempt = 0;
+    }
+    final revision = _tokenRevision;
+    _lastCheck = DateTime.now();
+    String? token;
+    try {
+      token = await (_gettingToken ??= FirebaseMessaging.instance
+          .getToken()
+          .timeout(const Duration(seconds: 4))
+          .whenComplete(() => _gettingToken = null));
+    } catch (_) {}
+    if (epoch != app.accountEpoch ||
+        app.loggingOut ||
+        !app.pushNotificationsEnabled ||
+        revision != _tokenRevision) {
+      return;
+    }
+    _tokenRetry?.cancel();
+    if (token == null || token.trim().isEmpty) {
+      await app.setPushPending(true);
+      const delays = [5, 30, 120, 300];
+      if (_attempt < delays.length) {
+        _tokenRetry = Timer(Duration(seconds: delays[_attempt++]), () {
+          if (epoch == app.accountEpoch) {
+            unawaited(recoverPush(requiredByServer: requiredByServer));
+          }
+        });
+      }
+      return;
+    }
+    _attempt = 0;
+    app.fcmToken = token;
+    if (!app.isLoggedIn && app.revocationPending) return;
+    if (!app.isLoggedIn) {
+      await ApiService.instance.updateFcmToken(token);
+    } else {
+      await ApiService.instance
+          .checkPushRegistration(token, requiredByServer: requiredByServer);
     }
   }
 
@@ -497,6 +588,13 @@ class NotificationService {
   Future<void> requestPermissionAfterArticlesLoaded() async {
     if (kIsWeb || !AppState.instance.pushNotificationsEnabled) return;
 
+    if (!_initialized) {
+      _permissionDue = true;
+      return;
+    }
+    if (_permissionInFlight) return;
+    _permissionInFlight = true;
+    _permissionDue = false;
     try {
       final prefs = await SharedPreferences.getInstance();
       final alreadyRequested =
@@ -506,51 +604,42 @@ class NotificationService {
       final messaging = FirebaseMessaging.instance;
       final currentSettings = await messaging.getNotificationSettings();
 
-      // If user has already granted or determined permission, don't re-prompt
+      // Android also reports denied before the first runtime request.
       if (currentSettings.authorizationStatus ==
               AuthorizationStatus.authorized ||
           currentSettings.authorizationStatus ==
               AuthorizationStatus.provisional ||
-          currentSettings.authorizationStatus == AuthorizationStatus.denied) {
+          (defaultTargetPlatform != TargetPlatform.android &&
+              currentSettings.authorizationStatus ==
+                  AuthorizationStatus.denied)) {
         _permissionRequested = true;
         await prefs.setBool('hasRequestedNotificationPermission', true);
-        final token = await messaging.getToken();
-        if (token != null) {
-          AppState.instance.fcmToken = token;
-          await ApiService.instance.updateFcmToken(token);
-        }
+        unawaited(recoverPush());
         return;
       }
 
-      _permissionRequested = true;
-      await prefs.setBool('hasRequestedNotificationPermission', true);
-
       await Future.delayed(const Duration(milliseconds: 1500));
 
+      if (!AppState.instance.pushNotificationsEnabled) return;
       final settings = await messaging.requestPermission(
         alert: true,
         badge: true,
         sound: true,
       );
+      _permissionStatus = settings.authorizationStatus;
+      _permissionRequested = true;
+      await prefs.setBool('hasRequestedNotificationPermission', true);
       debugPrint('[Notifications] permission: ${settings.authorizationStatus}');
       if (settings.authorizationStatus == AuthorizationStatus.denied) {
         debugPrint(
             '[Notifications] DENIED — no push will arrive on this device');
       }
 
-      final token = await messaging.getToken();
-      debugPrint('[Notifications] token after permission: ${token != null}');
-      if (token != null) {
-        AppState.instance.fcmToken = token;
-        try {
-          await ApiService.instance.updateFcmToken(token);
-          debugPrint('[Notifications] token registered with backend');
-        } catch (e) {
-          debugPrint('[Notifications] backend registration FAILED: $e');
-        }
-      }
+      unawaited(recoverPush());
     } catch (e) {
       debugPrint('NotificationService deferred permission error: $e');
+    } finally {
+      _permissionInFlight = false;
     }
   }
 
@@ -566,6 +655,11 @@ class NotificationService {
   Future<void> registerAsGuest() async {
     // With no token yet, registerGuestDevice gets one: a device missing from
     // the backend's sessions cannot receive pushes.
+    if (AppState.instance.pushNotificationsEnabled &&
+        (AppState.instance.fcmToken ?? '').isEmpty) {
+      _attempt = 0;
+      return recoverPush();
+    }
     await ApiService.instance.registerGuestDevice(
       deviceId: AppState.instance.deviceId,
       fcmToken: AppState.instance.fcmToken,
@@ -599,6 +693,8 @@ class NotificationService {
   /// notification_id opens its content once. Before Home is ready the
   /// target is held by [NotificationNavigationGate].
   Future<void> _handleTap(Map<String, dynamic> data) async {
+    unawaited(NotificationReceipts.instance
+        .enqueue(data.remove('receipt_token'), 'opened'));
     if (!await claimNotificationTap(data)) {
       debugPrint('[NotificationService] notification already opened, '
           'ignoring tap');
@@ -662,7 +758,7 @@ class NotificationService {
   static NotificationTarget targetForTap(Map<String, dynamic> data) {
     final target = NotificationDeepLinkResolver.resolveFromPayload(data);
     if (target.type != NotificationTargetType.unknown) return target;
-    debugPrint('[NotificationService] Unroutable payload, opening Home: $data');
+    debugPrint('[NotificationService] Unroutable notification, opening Home');
     return NotificationTarget.screen(
       screenName: 'home',
       notificationId: data['notification_id']?.toString(),
@@ -954,7 +1050,14 @@ class NotificationService {
         case NotificationTargetType.ugc:
           unawaited(AppState.instance.refreshReporterDashboard());
           UgcFeedFreshness.notifyPublished();
-          if (target.screenName == 'dashboard') {
+          if (target.screenName == 'growth' && target.identifier != null) {
+            final article = NewsArticle.fromJson(
+                {'id': target.identifier, 'feed_item_type': 'ugc'});
+            _openRoute(
+                navContext,
+                MaterialPageRoute(
+                    builder: (_) => NewsDetailScreen(article: article)));
+          } else if (target.screenName == 'dashboard') {
             _openRoute(
               navContext,
               MaterialPageRoute(builder: (_) => const MyPostsScreen()),

@@ -1,7 +1,6 @@
-import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
 
 import '../../theme/article_typography.dart';
 
@@ -64,7 +63,9 @@ class NewsShareCard extends StatelessWidget {
   /// Story text under the headline — Download sets it, Share leaves it
   /// empty.
   final String summary;
-  final Uint8List? photo;
+
+  /// Borrowed for the duration of the capture. Never decode during paint.
+  final ui.Image? photo;
 
   /// The photo's width / height. Given, the photo area takes the photo's
   /// own shape (within [minPhotoAspect]..[maxPhotoAspect]) so the whole
@@ -144,9 +145,8 @@ class NewsShareCard extends StatelessWidget {
             ConstrainedBox(
               key: const Key('share_card_text_area'),
               constraints: BoxConstraints(
-                  minHeight: portrait
-                      ? portraitTextAreaMinHeight
-                      : textAreaMinHeight),
+                  minHeight:
+                      portrait ? portraitTextAreaMinHeight : textAreaMinHeight),
               child: Padding(
                 padding: EdgeInsets.fromLTRB(
                     side, portrait ? 30 : 26, side, portrait ? 40 : 30),
@@ -230,11 +230,11 @@ class NewsShareCard extends StatelessWidget {
       // its top (faces, headlines), as on the app's cards.
       final a = photoAspect;
       final tall = a != null && a < minPhotoAspect;
-      return Image.memory(p,
+      return RawImage(
+          image: p,
           fit: BoxFit.cover,
           alignment: tall ? const Alignment(0, -0.4) : Alignment.center,
-          filterQuality: FilterQuality.high,
-          gaplessPlayback: true);
+          filterQuality: FilterQuality.high);
     }
     // No photo: the app's branded placeholder (orange gradient + logo), the
     // same look the feed uses for stories without a picture.
@@ -258,7 +258,9 @@ class NewsShareCard extends StatelessWidget {
 }
 
 /// Bold sans-serif, white at 35%.
-TextStyle get watermarkStyle => GoogleFonts.poppins(
+TextStyle get watermarkStyle => TextStyle(
+      fontFamily: 'Poppins_800',
+      fontFamilyFallback: const ['sans-serif'],
       fontSize: 78,
       fontWeight: FontWeight.w800,
       letterSpacing: 10,
@@ -281,9 +283,7 @@ class _VerticalWatermark extends StatelessWidget {
           quarterTurns: 3, // reads bottom → top
           child: Text(
             'VAARADHI',
-            // Poppins: the app's own Latin font, bundled via google_fonts and
-            // preloaded before capture (a named system font is not
-            // guaranteed on every phone).
+            // Use Poppins if loaded without a network request during export.
             style: watermarkStyle,
           ),
         ),
@@ -540,8 +540,8 @@ class _GlowWavesPainter extends CustomPainter {
       double x(double v) => left ? v : w - v;
       Path curve() => Path()
         ..moveTo(x(0), h * 0.12)
-        ..cubicTo(x(reach * 0.25), h * 0.62, x(reach * 0.6), h * 0.88,
-            x(reach), h);
+        ..cubicTo(
+            x(reach * 0.25), h * 0.62, x(reach * 0.6), h * 0.88, x(reach), h);
       final fill = curve()
         ..lineTo(x(0), h)
         ..close();

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
@@ -239,6 +240,7 @@ class HomeFeedRepository {
   Dio get _dio => _dioOverride ?? DioClient().dio;
 
   final Map<String, HomeBootstrap> _memory = {};
+  final Map<String, Future<HomeBootstrap?>> _pending = {};
   bool _preferLite = false;
 
   bool get prefersLite => _preferLite;
@@ -275,6 +277,7 @@ class HomeFeedRepository {
   /// HTTP status of the last failed `/feed/home/` load (null for a network
   /// or timeout failure), so the screen can tell 429 from 5xx from offline.
   int? lastFailureStatus;
+  Duration? retryDelay;
 
   /// The last Home kept for this viewer and place, if any — shown at once
   /// while the network refreshes it (stale-while-refresh). Tries the mode
@@ -341,6 +344,21 @@ class HomeFeedRepository {
     final mem = _memory[key];
     if (!forceRefresh && mem != null && mem.isFresh) return mem;
 
+    // Two simultaneous loads (for example, resume and pull-to-refresh)
+    // share only the live request with exactly the same reader and filters.
+    final pending = _pending[key];
+    if (pending != null) return pending;
+    final request = _fetchHome(key, params, lite);
+    _pending[key] = request;
+    try {
+      return await request;
+    } finally {
+      if (identical(_pending[key], request)) _pending.remove(key);
+    }
+  }
+
+  Future<HomeBootstrap?> _fetchHome(
+      String key, Map<String, String> params, bool lite) async {
     final watch = Stopwatch()..start();
     try {
       final response = await _dio.get(endpoint, queryParameters: params);
@@ -350,18 +368,23 @@ class HomeFeedRepository {
 
       final body = response.data;
       if (body is! Map) {
+        retryDelay = null;
         lastFailureStatus = response.statusCode;
         return null;
       }
       final map = Map<String, dynamic>.from(body);
       final result = HomeBootstrap.parse(map, lite: lite);
       _memory[key] = result;
+      retryDelay = null;
       lastFailureStatus = null;
       await _persist(key, map, lite);
       return result;
     } catch (e) {
       watch.stop();
       lastFailureStatus = e is DioException ? e.response?.statusCode : null;
+      retryDelay = e is DioException && lastFailureStatus == 429
+          ? ApiClient.retryDelay(e.response!)
+          : null;
       if (e is DioException &&
           (e.type == DioExceptionType.connectionTimeout ||
               e.type == DioExceptionType.receiveTimeout)) {
@@ -412,20 +435,25 @@ class HomeFeedRepository {
       String key, Map<String, dynamic> body, bool lite) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(
-        '$_prefsPrefix$key',
-        jsonEncode({
-          'at': DateTime.now().toIso8601String(),
-          'lite': lite,
-          'body': body,
-        }),
-      );
+      // setString updates the in-process cache immediately. Keep the platform
+      // write off the first paint path while still handling storage errors.
+      unawaited(prefs
+          .setString(
+            '$_prefsPrefix$key',
+            jsonEncode({
+              'at': DateTime.now().toIso8601String(),
+              'lite': lite,
+              'body': body,
+            }),
+          )
+          .catchError((Object _) => false));
     } catch (_) {}
   }
 
   @visibleForTesting
   void resetForTesting() {
     _memory.clear();
+    _pending.clear();
     _preferLite = false;
     lastFailureStatus = null;
   }

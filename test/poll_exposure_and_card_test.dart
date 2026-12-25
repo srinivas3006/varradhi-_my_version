@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vaaradhi/core/network/dio_client.dart';
 import 'package:vaaradhi/models/poll.dart';
 import 'package:vaaradhi/services/poll_exposure.dart';
+import 'package:vaaradhi/services/api_service.dart';
 import 'package:vaaradhi/state/app_state.dart';
 import 'package:vaaradhi/widgets/poll_card.dart';
 
@@ -30,7 +31,18 @@ class _Adapter implements HttpClientAdapter {
     calls++;
     return ResponseBody.fromString(
         jsonEncode(status < 300
-            ? {'data': {}}
+            ? {
+                'data': {
+                  'id': 'p1',
+                  'question': 'Who will win?',
+                  'option_a': 'Congress',
+                  'option_b': 'BRS',
+                  'vote_a_count': 1,
+                  'vote_b_count': 2,
+                  'total_votes': 3,
+                  'user_vote': 'a'
+                }
+              }
             : {
                 'errors': {'message': 'x'}
               }),
@@ -49,58 +61,39 @@ void main() {
   final exposure = PollExposure.instance;
 
   setUp(() {
+    ApiService.instance.resetPollRequestState();
     SharedPreferences.setMockInitialValues({});
     exposure.resetForTest();
     AppState.instance.language = 'English';
   });
   tearDown(() => AppState.instance.language = 'Telugu');
 
-  group('a poll is shown at most twice, and not after voting', () {
-    test('two sessions, then hidden', () async {
+  group('server-authoritative poll exposure', () {
+    test('legacy local flags cannot hide a reset vote', () async {
+      SharedPreferences.setMockInitialValues({
+        PollExposure.viewsKey: '{"p1":99}',
+        PollExposure.votedKey: ['p1']
+      });
       await exposure.ready();
-      final p = _poll();
-      expect(exposure.shouldShow(p), isTrue);
-
-      await exposure.markShown(p.id); // session 1
-      await exposure.markShown(p.id); // same session: still one view
-      expect(exposure.shouldShow(p), isTrue, reason: 'visible this session');
-
-      exposure.newSessionForTest();
-      await exposure.ready();
-      expect(exposure.shouldShow(p), isTrue, reason: 'one view so far');
-      await exposure.markShown(p.id); // session 2
-
-      exposure.newSessionForTest();
-      await exposure.ready();
-      expect(exposure.shouldShow(p), isFalse, reason: 'seen twice');
+      expect(exposure.shouldShow(_poll()), isTrue);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.containsKey(PollExposure.votedKey), isFalse);
     });
-
-    test('voting hides it from the next session on', () async {
-      await exposure.ready();
-      final p = _poll();
-      await exposure.markShown(p.id);
-      await exposure.markVoted(p.id);
-      expect(exposure.shouldShow(p), isTrue,
-          reason: 'the results stay where the reader voted');
-
+    test('server vote hides it next session; reset permits it again', () async {
+      await exposure.markShown('p1');
+      expect(exposure.shouldShow(_poll(voted: 1)), isTrue);
       exposure.newSessionForTest();
-      await exposure.ready();
-      expect(exposure.shouldShow(_poll()), isFalse);
-    });
-
-    test('a poll the server says was voted on is not offered', () async {
-      await exposure.ready();
       expect(exposure.shouldShow(_poll(voted: 1)), isFalse);
+      expect(exposure.shouldShow(_poll()), isTrue);
     });
-
-    test('eligible keeps order and drops the rest', () async {
-      await exposure.ready();
-      await exposure.markVoted('b');
-      exposure.newSessionForTest();
-      await exposure.ready();
-      final list = exposure
-          .eligible([_poll(id: 'a'), _poll(id: 'b'), _poll(id: 'c', voted: 0)]);
-      expect(list.map((p) => p.id), ['a']);
+    test('eligible preserves order and server vote state', () async {
+      expect(
+          exposure.eligible([
+            _poll(id: 'a'),
+            _poll(id: 'b', voted: 0),
+            _poll(id: 'c')
+          ]).map((p) => p.id),
+          ['a', 'c']);
     });
   });
 
@@ -136,7 +129,7 @@ void main() {
         (tester) async {
       await pump(tester, _poll());
       expect(find.text('Who will win?'), findsOneWidget);
-      expect(find.text('Tap an option to vote'), findsOneWidget);
+      expect(find.text('Select an option, then tap Vote'), findsOneWidget);
       for (var i = 0; i < 3; i++) {
         expect(find.byKey(Key('poll_option_$i')), findsOneWidget);
       }
@@ -144,17 +137,70 @@ void main() {
       expect(find.text('2 votes'), findsOneWidget);
     });
 
+    testWidgets(
+        'selection indicator follows the pending choice before submitting',
+        (tester) async {
+      await pump(tester, _poll());
+      final checked = find.byIcon(Icons.radio_button_checked_rounded);
+      expect(checked, findsNothing);
+      for (final i in [0, 1]) {
+        final row = find.byKey(Key('poll_option_$i'));
+        await tester.tap(row);
+        await tester.pumpAndSettle();
+        expect(checked, findsOneWidget);
+        expect(find.descendant(of: row, matching: checked), findsOneWidget);
+        expect(find.byType(LinearProgressIndicator), findsNothing);
+      }
+    });
+
+    testWidgets(
+        'large Telugu closed results wrap in dark mode with no false winner',
+        (tester) async {
+      AppState.instance.language = 'Telugu';
+      tester.view.physicalSize = const Size(640, 1136);
+      tester.view.devicePixelRatio = 2;
+      addTearDown(tester.view.reset);
+      final poll = Poll(
+          id: 'tie',
+          question: 'మీ ప్రాంతంలో ప్రాధాన్యత ఇవ్వాల్సిన అంశం ఏది?',
+          options: const ['ప్రజా రవాణా సౌకర్యాలు', 'తాగునీటి సరఫరా'],
+          votes: [15, 15],
+          coverageLevel: 'assembly',
+          isActive: false,
+          selectedOption: 1);
+      await tester.pumpWidget(MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+              body: MediaQuery(
+                  data:
+                      const MediaQueryData(textScaler: TextScaler.linear(1.8)),
+                  child: SingleChildScrollView(
+                      padding: const EdgeInsets.all(16),
+                      child: PollCard(poll: poll))))));
+      await tester.pumpAndSettle();
+      expect(find.text('తుది ఫలితాలు'), findsOneWidget);
+      expect(find.text('50.0%'), findsNWidgets(2));
+      expect(find.byType(LinearProgressIndicator), findsNWidgets(2));
+      expect(find.byIcon(Icons.emoji_events_rounded), findsNothing);
+      expect(find.byKey(const Key('poll_vote_submit')), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('voting shows results, ticks the pick and records it',
         (tester) async {
-      final adapter = _Adapter(201);
+      final adapter = _Adapter(200);
       ApiClient.instance.dio.httpClientAdapter = adapter;
       final poll = _poll();
       await pump(tester, poll);
       await tester.tap(find.byKey(const Key('poll_option_0')));
+      await tester.pump();
+      await tester.ensureVisible(find.byKey(const Key('poll_vote_submit')));
+      await tester.tap(find.byKey(const Key('poll_vote_submit')));
       await tester.pumpAndSettle();
 
       expect(adapter.calls, 1);
-      expect(poll.selectedOption, 0);
+      expect(poll.selectedOption, isNull,
+          reason: "input is not optimistically mutated");
       expect(find.text('3 votes'), findsOneWidget);
       expect(find.textContaining('%'), findsWidgets);
       expect(find.byKey(const Key('poll_voted_note')), findsOneWidget);
@@ -162,7 +208,7 @@ void main() {
 
       exposure.newSessionForTest();
       await exposure.ready();
-      expect(exposure.shouldShow(_poll()), isFalse);
+      expect(exposure.shouldShow(_poll(voted: 0)), isFalse);
     });
 
     testWidgets('a failed vote is undone so the reader can try again',
@@ -171,6 +217,9 @@ void main() {
       final poll = _poll();
       await pump(tester, poll);
       await tester.tap(find.byKey(const Key('poll_option_1')));
+      await tester.pump();
+      await tester.ensureVisible(find.byKey(const Key('poll_vote_submit')));
+      await tester.tap(find.byKey(const Key('poll_vote_submit')));
       await tester.pumpAndSettle();
       expect(poll.selectedOption, isNull);
       expect(poll.totalVotes, 2);
@@ -183,8 +232,7 @@ void main() {
       exposure.newSessionForTest();
       await exposure.ready();
       final prefs = await SharedPreferences.getInstance();
-      final views = jsonDecode(prefs.getString(PollExposure.viewsKey)!) as Map;
-      expect(views['seen'], 1);
+      expect(prefs.containsKey(PollExposure.viewsKey), isFalse);
     });
 
     testWidgets('no overflow on a small phone', (tester) async {

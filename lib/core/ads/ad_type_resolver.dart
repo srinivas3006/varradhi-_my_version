@@ -151,6 +151,7 @@ class AdTypeResolver {
 
   /// Returns true if the ad type is supported by current APK widgets.
   static bool isSupported(AdBanner ad) {
-    return resolve(ad) != AdPresentationType.unsupported;
+    return ad.validPresentation &&
+        resolve(ad) != AdPresentationType.unsupported;
   }
 }

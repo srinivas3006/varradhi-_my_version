@@ -1,3 +1,4 @@
+import 'package:geolocator/geolocator.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/api_service.dart';
@@ -19,6 +20,8 @@ class _NotificationSettingsScreenState
   bool _isLoading = true;
   bool _isSaving = false;
   bool _saveAgain = false;
+  Map<String, dynamic>? _saved;
+  int? _owner;
 
   // Preferences state
   bool _enabled = AppState.instance.pushNotificationsEnabled;
@@ -58,7 +61,9 @@ class _NotificationSettingsScreenState
     });
 
     try {
+      final owner = AppState.instance.accountEpoch;
       final prefs = await ApiService.instance.getNotificationPreferences();
+      if (owner != AppState.instance.accountEpoch) return;
       if (prefs != null && mounted) {
         setState(() {
           // Off on this phone counts as off, whatever the account says.
@@ -79,6 +84,8 @@ class _NotificationSettingsScreenState
           _quietHoursStart =
               prefs['quiet_hours_start']?.toString() ?? '22:00:00';
           _quietHoursEnd = prefs['quiet_hours_end']?.toString() ?? '06:00:00';
+          _owner = owner;
+          _saved = _values();
           _maxPerHour =
               prefs['max_per_hour'] is int ? prefs['max_per_hour'] : null;
           _maxPerDay =
@@ -92,7 +99,26 @@ class _NotificationSettingsScreenState
     }
   }
 
+  Map<String, dynamic> _values() => {
+        'enabled': _enabled,
+        'content_language': _contentLanguage,
+        'articles': _articles,
+        'posters': _posters,
+        'quotes': _quotes,
+        'ugc': _ugc,
+        'breaking_news': _breakingNews,
+        'live_news': _liveNews,
+        'local_news': _localNews,
+        'sports': _sports,
+        'politics': _politics,
+        'entertainment': _entertainment,
+        'business': _business,
+        'quiet_hours_start': _quietHoursStart,
+        'quiet_hours_end': _quietHoursEnd,
+      };
+
   Future<void> _savePreferences() async {
+    if (_saved == null || _owner != AppState.instance.accountEpoch) return;
     if (!AppState.instance.isLoggedIn) return;
     if (_isSaving) {
       // Changed while the last one was saving: save the latest after it.
@@ -103,28 +129,11 @@ class _NotificationSettingsScreenState
     setState(() => _isSaving = true);
     HapticFeedback.lightImpact();
 
-    final payload = {
-      'enabled': _enabled,
-      'content_language': _contentLanguage,
-      'articles': _articles,
-      'posters': _posters,
-      'quotes': _quotes,
-      'ugc': _ugc,
-      'breaking_news': _breakingNews,
-      'live_news': _liveNews,
-      'local_news': _localNews,
-      'sports': _sports,
-      'politics': _politics,
-      'entertainment': _entertainment,
-      'business': _business,
-      'quiet_hours_start': _quietHoursStart,
-      'quiet_hours_end': _quietHoursEnd,
-      'timezone': 'Asia/Kolkata',
-      'snoozed_until': null,
-    };
-
-    final success =
+    final payload = _values()
+      ..removeWhere((key, value) => _saved![key] == value);
+    final success = payload.isEmpty ||
         await ApiService.instance.updateNotificationPreferences(payload);
+    if (success) _saved!.addAll(payload);
     _isSaving = false;
     if (_saveAgain) {
       _saveAgain = false;
@@ -169,7 +178,14 @@ class _NotificationSettingsScreenState
           ),
         ),
       ),
-      body: _buildContent(isDark),
+      body: Column(children: [
+        if (Theme.of(context).platform == TargetPlatform.android)
+          TextButton.icon(
+              onPressed: Geolocator.openAppSettings,
+              icon: const Icon(Icons.settings_outlined),
+              label: const Text('Android నోటిఫికేషన్ అనుమతులు')),
+        Expanded(child: _buildContent(isDark)),
+      ]),
     );
   }
 
@@ -231,6 +247,14 @@ class _NotificationSettingsScreenState
     if (_isLoading) {
       return const Center(
           child: CircularProgressIndicator(color: AppColors.primary));
+    }
+
+    if (_saved == null || _owner != AppState.instance.accountEpoch) {
+      return Center(
+          child: TextButton.icon(
+              onPressed: _loadPreferences,
+              icon: const Icon(Icons.refresh),
+              label: const Text('మళ్లీ ప్రయత్నించండి')));
     }
 
     return SingleChildScrollView(
@@ -449,7 +473,9 @@ class _NotificationSettingsScreenState
           )
         ],
       ),
-      child: ClipRRect(
+      child: Material(
+        color: Colors.transparent,
+        clipBehavior: Clip.antiAlias,
         borderRadius: BorderRadius.circular(16),
         child: child,
       ),

@@ -1,4 +1,6 @@
 import '../core/utils/url_normalizer.dart';
+import 'ad_three_d_creative.dart';
+export 'ad_three_d_creative.dart';
 
 int _toInt(dynamic val, [int fallback = 0]) {
   if (val == null) return fallback;
@@ -33,10 +35,56 @@ class AdBanner {
   /// 3D ads: which 3D format to play (cube, prism, pillar, corner
   /// billboard, showcase) when the backend names one; empty = take turns.
   final String displayStyle;
+  final int trackingVersion;
+  final String exposureId;
+  final DateTime? exposureExpiresAt;
+  final String? variantId;
+  final String deliveryDeviceId;
+  final String deliveryContextKey;
+  final int? decisionContentIndex;
+  final Map<String, dynamic> creativeTracking;
+  final AdCreativePresentation presentation;
+  final ThreeDFaceAssets? faces;
+  late final AdBoundCreative boundCreative = AdBoundCreative(creativeTracking);
+
+  bool get isFourFace => presentation == AdCreativePresentation.fourFaces;
+  bool get validPresentation {
+    if (presentation == AdCreativePresentation.unsupported) return false;
+    if (!isFourFace) {
+      return boundCreative.presentation == AdCreativePresentation.singleImage;
+    }
+    return isThreeD &&
+        trackingVersion == 2 &&
+        (variantId == null || variantId!.isEmpty) &&
+        faces != null &&
+        safeAdFaceUrl(imageUrl).isNotEmpty &&
+        (destinationUrl.isEmpty || hasDestination) &&
+        boundCreative.presentation == AdCreativePresentation.fourFaces &&
+        faces!.sameAs(boundCreative.faces) &&
+        imageUrl == boundCreative.imageUrl &&
+        destinationUrl == boundCreative.destinationUrl;
+  }
+
+  String get offerKey => exposureId.isEmpty ? id : exposureId;
+  bool get hasDestination {
+    final uri = Uri.tryParse(destinationUrl.trim());
+    return uri != null &&
+        const {'http', 'https'}.contains(uri.scheme) &&
+        uri.host.isNotEmpty;
+  }
+
+  bool isFresh([DateTime? now]) =>
+      validPresentation &&
+      id.trim().isNotEmpty &&
+      trackingVersion == 2 &&
+      exposureId.isNotEmpty &&
+      exposureExpiresAt != null &&
+      exposureExpiresAt!
+          .isAfter((now ?? DateTime.now()).add(const Duration(seconds: 5)));
 
   AdBanner({
     required this.id,
-    this.title = 'Sponsored Promotion',
+    this.title = 'Sponsored',
     required this.imageUrl,
     this.videoUrl = '',
     required this.destinationUrl,
@@ -50,12 +98,23 @@ class AdBanner {
     this.dailyMaxImpressionsPerUser = 0,
     required this.ctr,
     this.displayStyle = '',
-  });
+    this.trackingVersion = 0,
+    this.exposureId = '',
+    this.exposureExpiresAt,
+    this.variantId,
+    this.deliveryDeviceId = '',
+    this.deliveryContextKey = '',
+    this.decisionContentIndex,
+    Map<String, dynamic> creativeTracking = const {},
+    this.presentation = AdCreativePresentation.singleImage,
+    this.faces,
+  }) : creativeTracking = freezeAdCreative(creativeTracking);
 
   int get displayDurationSeconds => durationSeconds;
 
   bool get isVideo =>
-      adType.toLowerCase() == 'video' || videoUrl.trim().isNotEmpty;
+      !isFourFace &&
+      (adType.toLowerCase() == 'video' || videoUrl.trim().isNotEmpty);
 
   bool get isBanner => adType.toLowerCase() == 'banner';
   bool get isBox => adType.toLowerCase() == 'box';
@@ -71,27 +130,62 @@ class AdBanner {
   bool get isBottomSticky => adType.toLowerCase() == 'bottom_sticky';
 
   factory AdBanner.fromJson(Map<String, dynamic> json) {
-    final rawImg =
-        (json['image_url'] ?? json['thumbnail_url'] ?? json['banner_url'])
+    final tracking =
+        json['tracking'] is Map ? json['tracking'] as Map : const {};
+    final suppliedCreative =
+        tracking['creative'] is Map ? tracking['creative'] as Map : const {};
+    final fourFace = json['presentation_mode'] == 'four_faces';
+    // The public selected creative is sufficient when tracking.creative is
+    // omitted. Freeze that same response's fields; never look up another ad or
+    // invent exposure identity. A supplied snapshot must still match strictly.
+    final creative = fourFace && !tracking.containsKey('creative')
+        ? <String, dynamic>{
+            'presentation_mode': json['presentation_mode'],
+            'faces': json['faces'],
+            'image_url': json['image_url'],
+            'destination_url': json['destination_url'],
+          }
+        : suppliedCreative;
+    final rawImg = (fourFace ? json['image_url'] : (json['image_url'] ??
+            creative['image_url'] ??
+            json['thumbnail_url'] ??
+            json['banner_url']))
+        ?.toString();
+    final rawVideo =
+        (json['video_url'] ?? creative['video_url'] ?? json['video'])
             ?.toString();
-    final rawVideo = (json['video_url'] ?? json['video'])?.toString();
-    final rawDest =
-        (json['destination_url'] ?? json['target_url'] ?? json['click_url'])
-            ?.toString();
+    final rawDest = (fourFace ? json['destination_url'] : (json['destination_url'] ??
+            creative['destination_url'] ??
+            json['target_url'] ??
+            json['click_url']))
+        ?.toString();
 
     return AdBanner(
       id: json['id']?.toString() ?? '',
       title: json['title']?.toString() ??
           json['headline']?.toString() ??
-          'Sponsored Promotion',
-      imageUrl: UrlNormalizer.normalize(rawImg),
+          'Sponsored',
+      imageUrl: fourFace ? safeAdFaceUrl(rawImg) : UrlNormalizer.normalize(rawImg),
       videoUrl: UrlNormalizer.normalize(rawVideo),
       destinationUrl: rawDest?.trim() ?? '',
       adType: json['ad_type']?.toString() ?? 'banner',
       placementZone: json['placement_zone']?.toString() ?? 'feed',
       targetScope: json['target_scope']?.toString() ?? 'global',
-      area: json['area']?.toString(),
-      areaId: json['area_id']?.toString(),
+      area: json['area'] is Map
+          ? json['area']['name']?.toString()
+          : json['area']?.toString(),
+      areaId:
+          (json['area_id'] ?? (json['area'] is Map ? json['area']['id'] : null))
+              ?.toString(),
+      trackingVersion: _toInt(tracking['tracking_version']),
+      exposureId: tracking['exposure_id']?.toString() ?? '',
+      exposureExpiresAt:
+          DateTime.tryParse(tracking['exposure_expires_at']?.toString() ?? ''),
+      variantId: tracking['variant_id']?.toString(),
+      creativeTracking: Map<String, dynamic>.unmodifiable(
+          Map<String, dynamic>.from(creative)),
+      presentation: parseAdPresentation(json['presentation_mode']),
+      faces: ThreeDFaceAssets.parse(json['faces']),
       displayFrequency: _toInt(json['display_frequency'], 5),
       durationSeconds: _toInt(
         json['display_duration_seconds'] ??
@@ -128,6 +222,8 @@ class AdBanner {
       'daily_max_impressions_per_user': dailyMaxImpressionsPerUser,
       'ctr': ctr,
       if (displayStyle.isNotEmpty) 'three_d_style': displayStyle,
+      if (isFourFace) 'presentation_mode': 'four_faces',
+      if (isFourFace && faces != null) 'faces': faces!.toJson(),
     };
   }
 
@@ -147,6 +243,13 @@ class AdBanner {
     int? dailyMaxImpressionsPerUser,
     double? ctr,
     String? displayStyle,
+    int? trackingVersion,
+    String? exposureId,
+    DateTime? exposureExpiresAt,
+    String? variantId,
+    String? deliveryDeviceId,
+    String? deliveryContextKey,
+    int? decisionContentIndex,
   }) {
     return AdBanner(
       id: id ?? this.id,
@@ -165,6 +268,16 @@ class AdBanner {
           dailyMaxImpressionsPerUser ?? this.dailyMaxImpressionsPerUser,
       ctr: ctr ?? this.ctr,
       displayStyle: displayStyle ?? this.displayStyle,
+      trackingVersion: trackingVersion ?? this.trackingVersion,
+      exposureId: exposureId ?? this.exposureId,
+      exposureExpiresAt: exposureExpiresAt ?? this.exposureExpiresAt,
+      variantId: variantId ?? this.variantId,
+      deliveryDeviceId: deliveryDeviceId ?? this.deliveryDeviceId,
+      deliveryContextKey: deliveryContextKey ?? this.deliveryContextKey,
+      decisionContentIndex: decisionContentIndex ?? this.decisionContentIndex,
+      creativeTracking: creativeTracking,
+      presentation: presentation,
+      faces: faces,
     );
   }
 }

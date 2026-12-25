@@ -9,6 +9,7 @@ import '../theme/article_typography.dart';
 import '../localization/app_translations.dart';
 import '../services/api_service.dart';
 import 'reaction_buttons.dart';
+import 'clickable_news_text.dart';
 import 'news_article_video_player.dart';
 import 'watermark/article_watermark_overlay.dart';
 
@@ -454,11 +455,10 @@ class _NewsFeedCardState extends State<NewsFeedCard>
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             Flexible(
-                              child: Text(
-                                toShow,
+                              child: ClickableNewsText(
+                                textSpan,
                                 maxLines: dynamicMaxLines,
                                 overflow: TextOverflow.ellipsis,
-                                textAlign: TextAlign.start,
                                 style: textStyle,
                               ),
                             ),

@@ -1,22 +1,19 @@
+import '../core/ads/ad_presentation_ownership.dart';
+import '../widgets/ads/cube_ad_surface.dart';
+import '../widgets/ads/four_face_ad_surface.dart';
+import '../widgets/ads/ad_badge.dart';
 import 'dart:async';
-import 'dart:ui' as ui;
+import '../core/ads/ad_host_capabilities.dart';
 import 'package:flutter/material.dart';
-import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import 'home_screen.dart';
-import '../services/api_service.dart';
+import '../services/news_connection.dart';
 
 import 'package:flutter/services.dart';
-import 'package:url_launcher/url_launcher.dart';
 import '../services/ad_manager.dart';
 import '../models/ad_banner.dart';
 import '../widgets/ads/ad_viewability_detector.dart';
 
-import '../core/media/media_resolver.dart';
-import '../core/media/media_source.dart';
-import '../core/media/network_video_playback_controller.dart';
-import '../core/media/video_playback_controller.dart';
-import '../core/media/video_player_widget.dart';
 import '../widgets/ads/full_screen_ad_image.dart';
 import '../widgets/ads/video_ad_card.dart';
 import 'package:cached_network_image/cached_network_image.dart';
@@ -51,54 +48,50 @@ class _SplashScreenState extends State<SplashScreen>
       ),
     );
 
+    unawaited(NewsConnection.start());
     _bootstrapApp();
   }
 
   Future<void> _bootstrapApp() async {
-    if (_starting || _navigated) return;
-    _starting = true;
-    final state = AppState.instance;
-    _controller.forward();
-    final healthy = await ApiService.instance.checkHealth();
-    if (!mounted) return;
-    if (!healthy) {
-      _starting = false;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: const Text('Unable to connect to the news service.'),
-        duration: const Duration(days: 1),
-        action: SnackBarAction(label: 'Retry', onPressed: _bootstrapApp),
-      ));
+    if (_starting || _navigated) {
       return;
     }
-
-    // Fire non-critical background bootstrap tasks asynchronously without stalling cold boot
-    if (!state.isLoggedIn) {
-      unawaited(
-        ApiService.instance
-            .registerGuestDevice(
-              deviceId: state.deviceId,
-              fcmToken: state.fcmToken,
-              installationSecret: state.installationSecret,
-            )
-            .catchError((_) => null),
-      );
-    } else {
-      unawaited(state.refreshRolesFromServer().catchError((_) => null));
-    }
-
-    // Await smooth animation completion before presenting HomeScreen
+    _starting = true;
     await _controller.forward();
+    if (!mounted) return;
+    try {
+      if (NewsConnection.online.value != false) {
+        await _trySplashAd();
+      }
+    } catch (_) {
+      // An unavailable ad must never prevent entry to Home.
+    }
+    if (!mounted || _navigated) return;
+    _openHome();
+  }
 
-    // Fetch and show Splash Ad before navigating
-    final ads = await AdManager.instance.getAdsForZone('splash');
-    // We don't filter by adType here because the backend might send any format for the splash placement,
-    // and we force it to full_screen in the overlay.
-    final ad = AdManager.instance.selectAd(ads);
+  Future<void> _trySplashAd() async {
+    final ads = await AdManager.instance
+        .getAdsForZone('splash')
+        .timeout(const Duration(seconds: 3), onTimeout: () => <AdBanner>[]);
+    if (!mounted || NewsConnection.online.value == false) return;
+    // The startup host accepts only its existing immersive formats; each keeps
+    // its declared renderer. Capability v1 is separately gated by the repository.
+    final ad = AdManager.instance.selectAd(ads
+        .where((ad) => const {
+              'full_screen',
+              'interstitial',
+              'video',
+              'poster',
+              'three_d'
+            }.contains(ad.adType))
+        .toList());
     if (ad != null && mounted && !_navigated) {
       await _showSplashAd(ad);
     }
+  }
 
-    if (!mounted || _navigated) return;
+  void _openHome() {
     _navigated = true;
 
     // Home is the root hub; it opens the Main News Spotlight feed on top
@@ -131,25 +124,14 @@ class _SplashScreenState extends State<SplashScreen>
       pageBuilder: (dialogContext, animation, secondaryAnimation) =>
           FadeTransition(
         opacity: animation,
-        child: _SplashAdOverlay(
+        child: SplashAdOverlay(
           ad: ad,
           onTap: () async {
-            AdManager.instance.recordClick(ad, placementZone: 'splash');
-            final uri = Uri.tryParse(ad.destinationUrl.trim());
-            if (ad.destinationUrl.trim().isNotEmpty && uri != null) {
-              // canLaunchUrl answers false whenever package visibility hides
-              // the handler; try the launch, then the in-app browser.
-              try {
-                final launched =
-                    await launchUrl(uri, mode: LaunchMode.externalApplication);
-                if (!launched) {
-                  await launchUrl(uri, mode: LaunchMode.inAppBrowserView);
-                }
-              } catch (_) {}
+            final opened =
+                await AdManager.instance.openAd(ad, placementZone: 'splash');
+            if (opened && dialogContext.mounted) {
+              Navigator.of(dialogContext).pop();
             }
-            // The ad may have closed itself (countdown ended) while the link
-            // was opening; popping again would close the splash, not the ad.
-            if (dialogContext.mounted) Navigator.of(dialogContext).pop();
           },
           onSkip: () {
             AdManager.instance.recordSkip(ad, placementZone: 'splash');
@@ -247,7 +229,7 @@ class SplashAdTiming {
 /// usable on a fixed short timer regardless of how long the creative runs,
 /// and a creative that cannot render at all closes itself instead of
 /// leaving a black screen.
-class _SplashAdOverlay extends StatefulWidget {
+class SplashAdOverlay extends StatefulWidget {
   final AdBanner ad;
   final VoidCallback onTap;
   final VoidCallback onSkip;
@@ -258,7 +240,8 @@ class _SplashAdOverlay extends StatefulWidget {
   /// The creative could not be rendered at all (no video, no poster).
   final VoidCallback onFailed;
 
-  const _SplashAdOverlay({
+  const SplashAdOverlay({
+    super.key,
     required this.ad,
     required this.onTap,
     required this.onSkip,
@@ -267,13 +250,11 @@ class _SplashAdOverlay extends StatefulWidget {
   });
 
   @override
-  State<_SplashAdOverlay> createState() => _SplashAdOverlayState();
+  State<SplashAdOverlay> createState() => _SplashAdOverlayState();
 }
 
-class _SplashAdOverlayState extends State<_SplashAdOverlay> {
-  NetworkVideoPlaybackController? _videoController;
-  bool _videoInitialized = false;
-  bool _videoFailed = false;
+class _SplashAdOverlayState extends State<SplashAdOverlay>
+    with WidgetsBindingObserver {
   Timer? _clock;
   int _elapsed = 0;
   bool _closed = false;
@@ -295,6 +276,13 @@ class _SplashAdOverlayState extends State<_SplashAdOverlay> {
   void initState() {
     super.initState();
 
+    WidgetsBinding.instance.addObserver(this);
+    _startClock();
+  }
+
+  void _startClock() {
+    _clock?.cancel();
+    if (_closed) return;
     _clock = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (!mounted) {
         timer.cancel();
@@ -308,17 +296,20 @@ class _SplashAdOverlayState extends State<_SplashAdOverlay> {
         _close(widget.onComplete);
       }
     });
+  }
 
-    // Initialize video player if this is a video ad
-    if (widget.ad.isVideo && widget.ad.videoUrl.isNotEmpty) {
-      _initVideoPlayer();
-    }
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _clock?.cancel();
+    if (state == AppLifecycleState.resumed) _startClock();
   }
 
   /// Dismisses once. The clock, a tap and a failed creative can all race to
   /// close the ad; firing two of them would pop the screen underneath.
   void _close(VoidCallback action) {
-    if (_closed || !mounted) return;
+    if (_closed || !mounted) {
+      return;
+    }
     _closed = true;
     action();
   }
@@ -329,73 +320,20 @@ class _SplashAdOverlayState extends State<_SplashAdOverlay> {
   /// Deferred to after the frame: this can be reached synchronously from
   /// [initState] when the video URL does not resolve, and popping a route
   /// mid-build throws.
-  void _failIfNothingToShow() {
-    if (widget.ad.imageUrl.isNotEmpty) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _close(widget.onFailed);
-    });
-  }
-
-  void _initVideoPlayer() {
-    final mediaSource = MediaResolver.resolve(
-      videoUrl: widget.ad.videoUrl,
-      thumbnailUrl: widget.ad.imageUrl,
-      isVideoFlag: true,
-    );
-
-    if (mediaSource.type == MediaSourceType.networkVideo) {
-      // With sound (product decision); the reader can mute it.
-      _videoController = NetworkVideoPlaybackController(
-        mediaSource,
-        autoPlay: true,
-        isMuted: false,
-        // Played once; it is never restarted.
-        loop: false,
-      );
-
-      final controller = _videoController!;
-      // Watched to the end: the ad is complete, even if its time is not up.
-      controller.addListener(() {
-        if (!mounted || _closed || !_videoInitialized) return;
-        if (VideoAdCard.reachedEnd(controller.value)) {
-          AdManager.instance.recordComplete(widget.ad,
-              placementZone: 'splash', contextKey: 'splash_${widget.ad.id}');
-          _close(widget.onComplete);
-        }
-      });
-      controller.initialize().then((_) {
-        if (!mounted || !identical(controller, _videoController)) return;
-        // initialize() reports a failure in its state, not by throwing.
-        if (controller.value.status == PlaybackStatus.error) {
-          setState(() => _videoFailed = true);
-          _failIfNothingToShow();
-          return;
-        }
-        setState(() {
-          _videoInitialized = true;
-        });
-        controller.play();
-      }).catchError((_) {
-        if (mounted) setState(() => _videoFailed = true);
-        // Fall back to the poster if there is one; otherwise there is
-        // nothing to show and holding the reader here serves no one.
-        if (mounted) _failIfNothingToShow();
-      });
-    } else {
-      // The URL did not resolve to a playable video at all.
-      _failIfNothingToShow();
-    }
-  }
-
   @override
   void dispose() {
     _clock?.cancel();
-    _videoController?.dispose();
+    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      AdHostCapabilities.splash.accepts(widget.ad)
+          ? AdImmersiveScope(active: true, child: _buildOverlay(context))
+          : const SizedBox.shrink();
+
+  Widget _buildOverlay(BuildContext context) {
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
@@ -406,10 +344,11 @@ class _SplashAdOverlayState extends State<_SplashAdOverlay> {
             behavior: HitTestBehavior.opaque,
             onTap: () {
               HapticFeedback.selectionClick();
-              _close(widget.onTap);
+              if (widget.ad.destinationUrl.isNotEmpty) widget.onTap();
             },
             child: AdViewabilityDetector(
               ad: widget.ad,
+              onUnavailable: () => _close(widget.onFailed),
               placementZone: 'splash',
               exposureKey: 'splash_${widget.ad.id}',
               child: _buildMedia(),
@@ -420,38 +359,12 @@ class _SplashAdOverlayState extends State<_SplashAdOverlay> {
           Positioned(
             top: MediaQuery.paddingOf(context).top + 16,
             left: 16,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-              decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: 0.6),
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(color: Colors.white24),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (widget.ad.isVideo)
-                    const Padding(
-                      padding: EdgeInsets.only(right: 5),
-                      child: Icon(Icons.videocam_rounded,
-                          color: Colors.amber, size: 14),
-                    ),
-                  const Text(
-                    'SPONSORED',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 10,
-                      fontWeight: FontWeight.bold,
-                      letterSpacing: 0.5,
-                    ),
-                  ),
-                ],
-              ),
-            ),
+            child: const AdBadge(label: 'Advertisement'),
           ),
 
           // Bottom gradient with title
-          if (widget.ad.title.isNotEmpty)
+          if (widget.ad.title.isNotEmpty &&
+              widget.ad.adType.toLowerCase() != 'video')
             Positioned(
               bottom: 0,
               left: 0,
@@ -489,34 +402,6 @@ class _SplashAdOverlayState extends State<_SplashAdOverlay> {
                     ),
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ),
-            ),
-
-          if (_videoInitialized && !_videoFailed && _videoController != null)
-            Positioned(
-              top: MediaQuery.paddingOf(context).top + 68,
-              right: 16,
-              child: ValueListenableBuilder(
-                valueListenable: _videoController!,
-                builder: (context, state, _) => GestureDetector(
-                  key: const Key('splash_ad_mute'),
-                  onTap: () => _videoController!.setMuted(!state.isMuted),
-                  child: Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.5),
-                      shape: BoxShape.circle,
-                      border: Border.all(color: Colors.white24),
-                    ),
-                    child: Icon(
-                      state.isMuted
-                          ? Icons.volume_off_rounded
-                          : Icons.volume_up_rounded,
-                      color: Colors.white,
-                      size: 18,
-                    ),
                   ),
                 ),
               ),
@@ -576,62 +461,31 @@ class _SplashAdOverlayState extends State<_SplashAdOverlay> {
     );
   }
 
-  /// Fills the screen behind a contained creative.
-  ///
-  /// BoxFit.contain guarantees the ad is never cropped or stretched, but that
-  /// leaves bars on any device whose aspect ratio differs from the creative's
-  /// — and on a black Scaffold those read as the app failing to load. A
-  /// blurred, darkened copy of the creative fills them instead, so the slot
-  /// looks deliberate at every size. Cropping the backdrop is fine: it is
-  /// decoration, not the advertisement.
-  Widget _backdrop() {
-    if (widget.ad.imageUrl.isEmpty) return const SizedBox.shrink();
-    return ImageFiltered(
-      imageFilter: ui.ImageFilter.blur(sigmaX: 32, sigmaY: 32),
-      child: Image.network(
-        widget.ad.imageUrl,
-        fit: BoxFit.cover,
-        color: Colors.black.withValues(alpha: 0.55),
-        colorBlendMode: BlendMode.darken,
-        errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-      ),
-    );
-  }
-
-  static const Widget _spinner = Center(
-    child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white),
-  );
-
   Widget _buildMedia() {
-    // Video ad: fills the screen like Reels (a portrait video always; a
-    // wide one is shown whole over the blurred poster). The poster shows
-    // while it loads, and stays if the video fails.
-    if (widget.ad.isVideo && _videoController != null && !_videoFailed) {
-      final controller = _videoController!;
-      return LayoutBuilder(builder: (context, c) {
-        final pageRatio = c.maxHeight > 0 && c.maxWidth.isFinite
-            ? c.maxWidth / c.maxHeight
-            : 0.0;
-        final fill = _videoInitialized &&
-            FullScreenAdImage.videoFills(
-                controller.value.aspectRatio, pageRatio);
-        return Stack(
-          fit: StackFit.expand,
-          children: [
-            if (_videoInitialized) ...[
-              if (!fill) _backdrop(),
-              VideoPlayerWidget(
-                controller: controller,
-                fit: fill ? BoxFit.cover : BoxFit.contain,
-                showControls: false,
-              ),
-            ] else if (widget.ad.imageUrl.isNotEmpty)
-              FullScreenAdImage(imageUrl: widget.ad.imageUrl)
-            else
-              _spinner,
-          ],
-        );
-      });
+    if (widget.ad.isFourFace) {
+      return FourFaceAdSurface(
+          ad: widget.ad,
+          immersive: true,
+          onFailed: () => _close(widget.onFailed),
+          onTap: widget.ad.hasDestination ? widget.onTap : null);
+    }
+    if (widget.ad.isThreeD) {
+      return CubeAdSurface(
+          imageUrl: widget.ad.imageUrl,
+          immersive: true,
+          onFailed: () => _close(widget.onFailed),
+          onTap: widget.ad.hasDestination ? widget.onTap : null);
+    }
+    if (widget.ad.adType.toLowerCase() == 'video') {
+      return VideoAdCard(
+          ad: widget.ad,
+          placementZone: 'splash',
+          fullScreen: true,
+          showDisclosure: false,
+          onFailed: () {
+            if (widget.ad.imageUrl.isEmpty) _close(widget.onFailed);
+          },
+          onCompleted: () => _close(widget.onComplete));
     }
 
     // Image ad — fills the phone screen when made in (or near) the phone's

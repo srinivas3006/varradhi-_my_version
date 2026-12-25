@@ -1,10 +1,12 @@
+import '../../core/ads/ad_presentation_ownership.dart';
+import '../../core/ads/ad_host_capabilities.dart';
+import '../../repositories/ad_repository.dart';
+import 'ad_badge.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:url_launcher/url_launcher.dart';
 import '../../models/ad_banner.dart';
 import '../../services/ad_manager.dart';
-import '../../theme/app_theme.dart';
 import 'ad_viewability_detector.dart';
 import 'full_screen_ad_image.dart';
 import 'video_ad_card.dart';
@@ -17,45 +19,50 @@ Future<bool> showInterstitialAd(BuildContext context) async {
     return false;
   }
 
-  // 2. Fetch eligible interstitial ads
-  final ads =
-      await AdManager.instance.getAdsForZone('feed', forceRefresh: true);
-  final ad = AdManager.instance.selectAd(
-    ads.where((ad) => ad.isInterstitial || ad.isFullScreen).toList(),
-  );
-  if (ad == null) {
-    return false;
-  }
-
-  if (!context.mounted) return false;
-
-  await Navigator.of(context).push(
-    PageRouteBuilder(
+  final ownership = AdPresentationOwnership.instance;
+  final lease = ownership.reserveModal();
+  if (lease == null) return false;
+  final origin = ModalRoute.of(context);
+  try {
+    final response = await AdRepository.instance.decision(
+        placementZone: 'feed',
+        host: AdHostCapabilities.exit,
+        slot: 'article_exit',
+        adType: 'interstitial');
+    final ad = response.data?.where((ad) => ad.isInterstitial).firstOrNull;
+    if (ad == null ||
+        !context.mounted ||
+        (origin != null && !origin.isCurrent)) {
+      return false;
+    }
+    await Navigator.of(context).push(PageRouteBuilder(
       opaque: true,
       transitionDuration: const Duration(milliseconds: 250),
-      pageBuilder: (_, __, ___) => _InterstitialAdScreen(ad: ad),
+      pageBuilder: (_, __, ___) => InterstitialAdScreen(ad: ad),
       transitionsBuilder: (_, anim, __, child) =>
           FadeTransition(opacity: anim, child: child),
-    ),
-  );
-
-  return true;
+    ));
+    return true;
+  } finally {
+    ownership.releaseModal(lease);
+  }
 }
 
-class _InterstitialAdScreen extends StatefulWidget {
+class InterstitialAdScreen extends StatefulWidget {
   final AdBanner ad;
 
-  const _InterstitialAdScreen({required this.ad});
+  const InterstitialAdScreen({super.key, required this.ad});
 
   @override
-  State<_InterstitialAdScreen> createState() => _InterstitialAdScreenState();
+  State<InterstitialAdScreen> createState() => _InterstitialAdScreenState();
 }
 
-class _InterstitialAdScreenState extends State<_InterstitialAdScreen>
+class _InterstitialAdScreenState extends State<InterstitialAdScreen>
     with WidgetsBindingObserver {
   int _secondsLeft = 0;
   Timer? _timer;
   bool _canSkip = true;
+  bool _mediaFailed = false;
 
   @override
   void initState() {
@@ -116,20 +123,15 @@ class _InterstitialAdScreenState extends State<_InterstitialAdScreen>
   }
 
   Future<void> _handleTap() async {
-    HapticFeedback.selectionClick();
-    AdManager.instance
-        .recordClick(widget.ad, placementZone: widget.ad.placementZone);
-
-    if (widget.ad.destinationUrl.isNotEmpty) {
-      final uri = Uri.tryParse(widget.ad.destinationUrl);
-      if (uri != null && await canLaunchUrl(uri)) {
-        await launchUrl(uri, mode: LaunchMode.externalApplication);
-      }
-    }
+    await AdManager.instance
+        .openAd(widget.ad, placementZone: widget.ad.placementZone);
   }
 
   @override
   Widget build(BuildContext context) {
+    if (!AdHostCapabilities.exit.accepts(widget.ad)) {
+      return const SizedBox.shrink();
+    }
     return AdViewabilityDetector(
       ad: widget.ad,
       placementZone: widget.ad.placementZone,
@@ -145,21 +147,32 @@ class _InterstitialAdScreenState extends State<_InterstitialAdScreen>
               key: const Key('interstitial_creative'),
               behavior: HitTestBehavior.opaque,
               onTap: _handleTap,
-              child: widget.ad.videoUrl.isNotEmpty
+              child: widget.ad.adType == 'video' &&
+                      widget.ad.videoUrl.isNotEmpty
                   ? VideoAdCard(
                       ad: widget.ad,
                       placementZone: widget.ad.placementZone,
                       exposureKey: 'interstitial_${widget.ad.id}',
                       fullScreen: true,
+                      showDisclosure: false,
                       // The title and call to action below are this screen's.
                       showDetails: false,
                     )
                   : FullScreenAdImage(
                       imageUrl: widget.ad.imageUrl,
-                      errorBuilder: (_) => const Center(
-                        child: Icon(Icons.campaign_rounded,
-                            size: 72, color: Colors.white54),
-                      ),
+                      errorBuilder: (_) {
+                        if (!_mediaFailed) {
+                          _mediaFailed = true;
+                          _timer?.cancel();
+                          WidgetsBinding.instance.addPostFrameCallback((_) {
+                            if (mounted &&
+                                (ModalRoute.of(context)?.isCurrent ?? true)) {
+                              Navigator.of(context).maybePop();
+                            }
+                          });
+                        }
+                        return const SizedBox.shrink();
+                      },
                     ),
             ),
             // Title and call to action on a fade at the bottom, over the
@@ -217,79 +230,27 @@ class _InterstitialAdScreenState extends State<_InterstitialAdScreen>
                           style: const TextStyle(
                               color: Colors.white70, fontSize: 12.5),
                         ),
-                        const SizedBox(height: 14),
-                        SizedBox(
-                          width: double.infinity,
-                          child: ElevatedButton(
-                            onPressed: _handleTap,
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: AppColors.primary,
-                              foregroundColor: Colors.white,
-                              padding: const EdgeInsets.symmetric(vertical: 14),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(14),
-                              ),
-                            ),
-                            child: const Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Text(
-                                  'Learn More',
-                                  style: TextStyle(
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                                SizedBox(width: 8),
-                                Icon(Icons.arrow_forward_rounded, size: 18),
-                              ],
-                            ),
-                          ),
-                        ),
                       ],
                     ),
                   ),
 
                   // Top Bar: "Sponsored" Tag & Close/Skip Button
                   Positioned(
-                    top: 12,
+                    top: MediaQuery.paddingOf(context).top + 12,
                     left: 16,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 10, vertical: 5),
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.6),
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(color: Colors.white24, width: 0.8),
-                      ),
-                      child: const Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(Icons.campaign_rounded,
-                              color: Colors.amber, size: 14),
-                          SizedBox(width: 5),
-                          Text(
-                            'SPONSORED',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 0.5,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
+                    child: const AdBadge(label: 'Advertisement'),
                   ),
 
                   Positioned(
-                    top: 12,
+                    top: MediaQuery.paddingOf(context).top + 12,
                     right: 16,
                     child: _canSkip
                         ? GestureDetector(
                             onTap:
                                 _secondsLeft == 0 ? _handleClose : _handleSkip,
                             child: Container(
+                              constraints: const BoxConstraints(
+                                  minWidth: 48, minHeight: 48),
                               padding: const EdgeInsets.symmetric(
                                   horizontal: 14, vertical: 8),
                               decoration: BoxDecoration(

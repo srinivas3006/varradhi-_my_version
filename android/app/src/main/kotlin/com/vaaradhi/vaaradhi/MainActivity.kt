@@ -2,6 +2,9 @@ package com.vaaradhi.vaaradhi
 
 import android.content.Intent
 import android.os.Bundle
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import androidx.core.view.WindowCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -20,6 +23,35 @@ class MainActivity : FlutterActivity() {
         super.onCreate(savedInstanceState)
     }
 
+    private var connectionChannel: MethodChannel? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private fun registerConnection(engine: FlutterEngine) {
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return
+        val channel = MethodChannel(engine.dartExecutor.binaryMessenger, "com.varadhi/news_connection")
+        connectionChannel = channel
+        fun connected(): Boolean {
+            val network = manager.activeNetwork ?: return false
+            return manager.getNetworkCapabilities(network)
+                ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        }
+        channel.setMethodCallHandler { call, result ->
+            if (call.method == "current") result.success(connected()) else result.notImplemented()
+        }
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            private fun publish() {
+                runOnUiThread {
+                    if (connectionChannel === channel) channel.invokeMethod("changed", connected())
+                }
+            }
+            override fun onAvailable(network: Network) = publish()
+            override fun onLost(network: Network) = publish()
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = publish()
+        }
+        runCatching { manager.registerDefaultNetworkCallback(callback) }
+            .onSuccess { networkCallback = callback }
+    }
+
     private var deepLinkChannel: MethodChannel? = null
     private var initialLinkConsumed = false
     private var watermarkChannel: MethodChannel? = null
@@ -27,6 +59,18 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         registerWatermark(flutterEngine)
+        registerConnection(flutterEngine)
+        ShareJpegEncoder.register(flutterEngine.dartExecutor.binaryMessenger)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.varadhi/arc_flex")
+            .setMethodCallHandler { call, result ->
+                if (call.method == "lowRam") {
+                    val manager = getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager
+                    result.success(manager.isLowRamDevice)
+                } else {
+                    result.notImplemented()
+                }
+            }
+        GrowthBridge(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         deepLinkChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             DEEP_LINK_CHANNEL,
@@ -76,6 +120,12 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        connectionChannel?.setMethodCallHandler(null)
+        connectionChannel = null
+        networkCallback?.let { callback ->
+            runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback) }
+        }
+        networkCallback = null
         deepLinkChannel?.setMethodCallHandler(null)
         deepLinkChannel = null
         watermarkChannel?.setMethodCallHandler(null)

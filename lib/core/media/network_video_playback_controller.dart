@@ -20,6 +20,9 @@ class NetworkVideoPlaybackController extends VideoPlaybackController {
   });
 
   VideoPlayerController? get rawController => _controller;
+  int _seekRevision = 0, _seeks = 0;
+  int get seekRevision => _seekRevision;
+  bool get isSeeking => _seeks > 0;
 
   @override
   Future<void> initialize() async {
@@ -55,11 +58,14 @@ class NetworkVideoPlaybackController extends VideoPlaybackController {
       }
 
       await ctrl.setLooping(loop);
+      if (_isDisposed) return;
       await ctrl.setVolume(value.isMuted ? 0.0 : 1.0);
+      if (_isDisposed) return;
 
       ctrl.addListener(_onControllerUpdate);
 
-      final initialRatio = ctrl.value.aspectRatio > 0 ? ctrl.value.aspectRatio : 16 / 9;
+      final initialRatio =
+          ctrl.value.aspectRatio > 0 ? ctrl.value.aspectRatio : 16 / 9;
 
       value = value.copyWith(
         status: autoPlay ? PlaybackStatus.playing : PlaybackStatus.ready,
@@ -109,7 +115,8 @@ class NetworkVideoPlaybackController extends VideoPlaybackController {
       status: newStatus,
       position: ctrlValue.position,
       duration: ctrlValue.duration,
-      aspectRatio: ctrlValue.aspectRatio > 0 ? ctrlValue.aspectRatio : value.aspectRatio,
+      aspectRatio:
+          ctrlValue.aspectRatio > 0 ? ctrlValue.aspectRatio : value.aspectRatio,
     );
   }
 
@@ -118,6 +125,7 @@ class NetworkVideoPlaybackController extends VideoPlaybackController {
     if (_isDisposed || _controller == null || !value.isInitialized) return;
     try {
       await _controller!.play();
+      if (_isDisposed) return;
       value = value.copyWith(status: PlaybackStatus.playing);
     } catch (e) {
       debugPrint('[NetworkVideoPlaybackController] play() error: $e');
@@ -129,6 +137,7 @@ class NetworkVideoPlaybackController extends VideoPlaybackController {
     if (_isDisposed || _controller == null || !value.isInitialized) return;
     try {
       await _controller!.pause();
+      if (_isDisposed) return;
       value = value.copyWith(status: PlaybackStatus.paused);
     } catch (e) {
       debugPrint('[NetworkVideoPlaybackController] pause() error: $e');
@@ -138,11 +147,18 @@ class NetworkVideoPlaybackController extends VideoPlaybackController {
   @override
   Future<void> seek(Duration position) async {
     if (_isDisposed || _controller == null || !value.isInitialized) return;
+    ++_seekRevision;
+    ++_seeks;
+    notifyListeners();
     try {
       await _controller!.seekTo(position);
+      if (_isDisposed) return;
       value = value.copyWith(position: position);
     } catch (e) {
       debugPrint('[NetworkVideoPlaybackController] seek() error: $e');
+    } finally {
+      --_seeks;
+      if (!_isDisposed) notifyListeners();
     }
   }
 

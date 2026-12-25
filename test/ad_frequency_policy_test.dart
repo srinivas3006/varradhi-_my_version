@@ -120,10 +120,22 @@ void main() {
     expect(_adIds(run), ['x', 'x', 'x']);
   });
 
-  test('Home and Spotlight use their policies', () {
-    expect(File('lib/screens/news_feed_tab.dart').readAsStringSync(),
-        contains('policy: AdFrequencyPolicy.home'));
-    expect(File('lib/spotlight/spotlight_controller.dart').readAsStringSync(),
-        contains('policy: AdFrequencyPolicy.spotlight'));
+  test(
+      'Home and Spotlight use backend opportunities without a second local gate',
+      () {
+    expect(
+        File('lib/screens/news_feed_tab.dart').readAsStringSync(),
+        allOf(contains('AdOpportunity(AdHostCapabilities.home'),
+            isNot(contains('policy: AdFrequencyPolicy.home'))));
+    final controller =
+        File('lib/spotlight/spotlight_controller.dart').readAsStringSync();
+    expect(controller, contains('AdOpportunity(AdHostCapabilities.spotlight'));
+    // The legacy content builder receives an empty ad pool. Only the
+    // decision insertion path handles real Spotlight offers.
+    final insert =
+        controller.substring(controller.indexOf('void _insertAdAtSlot('));
+    expect(insert, contains('adBanner: offer'));
+    expect(insert, isNot(contains('AdFrequencyPolicy')));
+    expect(insert, isNot(contains('displayFrequency')));
   });
 }

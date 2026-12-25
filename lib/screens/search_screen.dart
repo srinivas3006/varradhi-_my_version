@@ -1,3 +1,6 @@
+import '../core/ads/ad_opportunity.dart';
+import '../core/ads/ad_host_capabilities.dart';
+import '../widgets/ads/indexed_ad_boundary.dart';
 import '../services/analytics_queue.dart';
 import 'dart:async';
 import 'package:dio/dio.dart';
@@ -9,7 +12,6 @@ import '../localization/app_translations.dart';
 import '../models/news_article.dart';
 import '../services/api_service.dart';
 import '../theme/app_theme.dart';
-import '../services/ad_manager.dart';
 import '../core/ads/ad_insertion.dart';
 import '../widgets/ads/unified_ad_widget.dart';
 
@@ -21,6 +23,7 @@ class SearchScreen extends StatefulWidget {
 }
 
 class _SearchScreenState extends State<SearchScreen> {
+  final _adOpportunities = AdOpportunity(AdHostCapabilities.search);
   final _controller = TextEditingController();
   final _focusNode = FocusNode();
   List<NewsArticle> _results = [];
@@ -45,9 +48,25 @@ class _SearchScreenState extends State<SearchScreen> {
     await prefs.setStringList(_recentKey, List<String>.from(_recent));
   }
 
+  late String _pollIdentity;
+  void _onPollIdentityChanged() {
+    final identity = ApiService.pollContextKey;
+    if (identity == _pollIdentity || !mounted) return;
+    _pollIdentity = identity;
+    ++_queryGeneration;
+    _debounce?.cancel();
+    setState(_clearResults);
+    if (_place != null ||
+        _controller.text.trim().runes.length >= SearchResult.minQueryLength) {
+      _runSearch(_controller.text, submitted: false);
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    _pollIdentity = ApiService.pollContextKey;
+    AppState.instance.addListener(_onPollIdentityChanged);
     _loadTrending();
     _loadRecent();
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -79,11 +98,49 @@ class _SearchScreenState extends State<SearchScreen> {
   /// The backend's own words, shown for a query it refused.
   String? _errorMessage;
   CancelToken? _inFlight;
+  CancelToken? _autocomplete;
+  SearchPlace? _place;
+  List<SearchPlace> _matches = const [];
+  String? _loadingTerm;
+  bool _submitted = false;
+
+  void _selectPlace(SearchPlace? place) {
+    _debounce?.cancel();
+    _focusNode.unfocus();
+    if (place != null) _controller.clear();
+    setState(() {
+      _place = place;
+      _clearResults();
+    });
+    _runSearch(_controller.text, submitted: false);
+  }
+
+  Future<void> _suggestPlaces(String query, int generation) async {
+    final cancel = _autocomplete = CancelToken();
+    // A slow optional lookup must never hold up content results.
+    _debounce = Timer(debounce, () => _runSearch(query, submitted: false));
+    final rows = await ApiService.instance
+        .searchLocations(query, limit: 10, cancelToken: cancel);
+    if (!mounted || generation != _queryGeneration || cancel.isCancelled) {
+      return;
+    }
+    final places = SearchPlace.parse(rows);
+    if (places.isEmpty) {
+      _runSearch(query, submitted: false);
+    } else {
+      setState(() => _matches = places);
+    }
+  }
 
   /// Typing pause before a live search (search handover: 400-500 ms).
   static const debounce = Duration(milliseconds: 450);
 
   void _clearResults() {
+    _autocomplete?.cancel();
+    _loadingTerm = null;
+    _matches = const [];
+    _suggestions = [];
+
     _inFlight?.cancel();
     _results = [];
     _presentedResults = [];
@@ -95,16 +152,35 @@ class _SearchScreenState extends State<SearchScreen> {
 
   void _onQueryChanged(String query) {
     _debounce?.cancel();
-    ++_queryGeneration;
-    if (query.trim().length < SearchResult.minQueryLength) {
-      setState(_clearResults);
+    final generation = ++_queryGeneration;
+    _autocomplete?.cancel();
+    _inFlight?.cancel();
+    _loadingTerm = null;
+    _matches = const [];
+    final term = query.trim();
+    if (term.runes.length < SearchResult.minQueryLength) {
+      if (_place != null && term.isEmpty) {
+        _runSearch('', submitted: false);
+      } else {
+        setState(_clearResults);
+      }
       return;
     }
-    _debounce = Timer(debounce, () => _runSearch(query, submitted: false));
+    setState(() => _isLoading = true);
+    _debounce = Timer(debounce, () {
+      if (_place == null &&
+          term.runes.length <= 200 &&
+          !RegExp(r'^[0-9]{6}$').hasMatch(term)) {
+        _suggestPlaces(term, generation);
+      } else {
+        _runSearch(term, submitted: false);
+      }
+    });
   }
 
   /// Runs [term] as a new search from a chip (suggestion, trend).
   void _searchTerm(String term) {
+    _matches = const [];
     _controller.text = term;
     _controller.selection = TextSelection.collapsed(offset: term.length);
     _runSearch(term);
@@ -113,14 +189,37 @@ class _SearchScreenState extends State<SearchScreen> {
   /// [submitted]: the reader asked for this search (keyboard search, a
   /// recent / trending / suggested term) - only these are reported as
   /// `search_query`, not the live results while typing.
-  void _runSearch(String query, {bool submitted = true}) async {
+  Future<void> _runSearch(String query,
+      {bool submitted = true, bool force = false}) async {
     _debounce?.cancel();
-    final generation = ++_queryGeneration;
+    _autocomplete?.cancel();
     final trimmed = query.trim();
-    if (trimmed.length < SearchResult.minQueryLength) {
+    if (!force && _loadingTerm == trimmed && _inFlight?.isCancelled == false) {
+      _submitted = _submitted || submitted;
+      return;
+    }
+    // Keyboard submit often follows an already completed live search.
+    if (!force &&
+        submitted &&
+        !_isLoading &&
+        _errorKind == null &&
+        _response != null &&
+        trimmed == _shownQuery) {
+      if (!_submitted) {
+        _submitted = true;
+        await _recordSearch(trimmed, _response!);
+      }
+      return;
+    }
+    final generation = ++_queryGeneration;
+    _adOpportunities.reset();
+    if (trimmed.runes.length < SearchResult.minQueryLength &&
+        !(trimmed.isEmpty && _place != null)) {
       setState(_clearResults);
       return;
     }
+    _loadingTerm = trimmed;
+    _submitted = submitted;
     // The previous request is dropped; its answer could not replace this
     // one anyway (generation check below).
     _inFlight?.cancel();
@@ -134,15 +233,19 @@ class _SearchScreenState extends State<SearchScreen> {
 
     final futureResponse = ApiService.instance.search(
       trimmed,
-      lang: AppState.instance.contentLanguage,
+      lang: AppState.instance.feedLang,
+      state: _place?.fields['state'],
+      district: _place?.fields['district'],
+      subdistrict: _place?.fields['subdistrict'],
+      village: _place?.fields['village'],
       cancelToken: cancel,
     );
-    final futureAds = AdManager.instance.getAdsForZone('search');
 
     final response = await futureResponse;
-    final ads = await futureAds;
 
     if (!mounted || generation != _queryGeneration) return;
+    _loadingTerm = null;
+    if (cancel.isCancelled) return;
     if (response.errorKind != null) {
       setState(() {
         _isLoading = false;
@@ -150,13 +253,6 @@ class _SearchScreenState extends State<SearchScreen> {
         _errorMessage = response.error;
       });
       return;
-    }
-
-    if (submitted) {
-      unawaited(AnalyticsQueue.instance.track('search_query', metadata: {
-        'q': trimmed,
-        'result_count': response.universalResultCount,
-      }));
     }
 
     setState(() {
@@ -168,20 +264,27 @@ class _SearchScreenState extends State<SearchScreen> {
           .where((s) => s.toLowerCase() != trimmed.toLowerCase())
           .take(8)
           .toList();
-      _presentedResults = insertAdsIntoFeed<NewsArticle>(
-        contentItems: _results,
-        eligibleAds: ads.cast(),
-        placementZone: 'search',
-        allowTimed: false,
-        contentKey: (article) => 'search:${article.id}',
-      );
+      _presentedResults = [
+        for (final article in _results)
+          FeedPresentationItem<NewsArticle>.content(article,
+              stableKey: 'search:${article.id}')
+      ];
       _isLoading = false;
-      if (submitted && !_recent.contains(trimmed)) {
-        _recent.insert(0, trimmed);
-        if (_recent.length > 6) _recent.removeLast();
-      }
     });
-    await _saveRecent();
+    if (_submitted) await _recordSearch(trimmed, response);
+  }
+
+  Future<void> _recordSearch(String trimmed, SearchResult response) async {
+    if (trimmed.isEmpty) return;
+    unawaited(AnalyticsQueue.instance.track('search_query', metadata: {
+      'q': trimmed,
+      'result_count': response.universalResultCount,
+    }));
+    if (!_recent.contains(trimmed)) {
+      _recent.insert(0, trimmed);
+      if (_recent.length > 6) _recent.removeLast();
+      await _saveRecent();
+    }
   }
 
   @override
@@ -247,8 +350,7 @@ class _SearchScreenState extends State<SearchScreen> {
                       ),
                       onPressed: () {
                         _controller.clear();
-                        ++_queryGeneration;
-                        setState(_clearResults);
+                        _onQueryChanged('');
                       },
                     )
                   : null,
@@ -271,9 +373,25 @@ class _SearchScreenState extends State<SearchScreen> {
           ),
         ],
       ),
-      body: _controller.text.trim().length < SearchResult.minQueryLength
-          ? _buildSuggestions(isDark, telugu)
-          : _buildBody(isDark),
+      body: Column(children: [
+        if (_place != null)
+          Align(
+              alignment: Alignment.centerLeft,
+              child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: InputChip(
+                      key: const Key('search_place_filter'),
+                      avatar: const Icon(Icons.place_outlined, size: 18),
+                      label: Text(_place!.label(telugu),
+                          overflow: TextOverflow.ellipsis),
+                      onDeleted: () => _selectPlace(null)))),
+        Expanded(
+            child: _place == null &&
+                    _controller.text.trim().runes.length <
+                        SearchResult.minQueryLength
+                ? _buildSuggestions(isDark, telugu)
+                : _buildBody(isDark)),
+      ]),
     );
   }
 
@@ -398,6 +516,15 @@ class _SearchScreenState extends State<SearchScreen> {
 
   Widget _buildBody(bool isDark) {
     final response = _response;
+    if (_matches.isNotEmpty && (_isLoading || response == null)) {
+      return ListView(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          children: [
+            if (_isLoading) const LinearProgressIndicator(),
+            SearchPlaces(places: _matches, onSelect: _selectPlace),
+            if (_errorKind != null) _buildErrorBanner(isDark),
+          ]);
+    }
     // Results already on screen stay there, with the message above them.
     if (_errorKind != null && response == null) return _buildError(isDark);
     if (response == null) {
@@ -407,13 +534,25 @@ class _SearchScreenState extends State<SearchScreen> {
           : const SizedBox.shrink();
     }
     final Widget results;
-    if (!response.hasSections || response.isEmpty) {
+    if (_matches.isEmpty &&
+        (response.isEmpty ||
+            (!response.hasSections &&
+                !response.hasNext &&
+                response.locations.isEmpty &&
+                response.related.isEmpty &&
+                response.suggestions.isEmpty))) {
       // Older backend (articles only), or "No results found".
       results = _buildResults(isDark);
     } else {
       results = UniversalSearchResults(
+        key: ObjectKey(response),
         result: response,
         query: _shownQuery,
+        fallbackPlaces: _matches,
+        placeLabel: _place?.label(AppState.instance.language == 'Telugu'),
+        onPlace: _selectPlace,
+        adOpportunities: _adOpportunities,
+        adRequestsEnabled: !_isLoading,
         presentedArticles: _presentedResults,
         onSearchTerm: _searchTerm,
       );
@@ -424,7 +563,11 @@ class _SearchScreenState extends State<SearchScreen> {
         Expanded(
           child: Stack(
             children: [
-              Positioned.fill(child: results),
+              Positioned.fill(
+                  child: RefreshIndicator(
+                      onRefresh: () => _runSearch(_controller.text,
+                          submitted: false, force: true),
+                      child: results)),
               if (_isLoading)
                 const Positioned(
                   top: 0,
@@ -603,15 +746,27 @@ class _SearchScreenState extends State<SearchScreen> {
         }
 
         final article = item.content!;
-        return SearchArticleTile(article: article);
+        return IndexedAdBoundary(
+            key: ValueKey(
+                'search_boundary_${identityHashCode(_response)}_${article.id}'),
+            controller: _adOpportunities,
+            requestEnabled: !_isLoading,
+            index: index + 1,
+            total: _results.length,
+            language: article.language,
+            category: article.category,
+            child: SearchArticleTile(article: article));
       },
     );
   }
 
   @override
   void dispose() {
+    AppState.instance.removeListener(_onPollIdentityChanged);
     _debounce?.cancel();
     _inFlight?.cancel();
+    _autocomplete?.cancel();
+    _adOpportunities.dispose();
     _controller.dispose();
     _focusNode.dispose();
     super.dispose();

@@ -1,8 +1,7 @@
-import 'dart:ui';
+import 'ad_badge.dart';
+import '../../core/ads/ad_video_measurement.dart';
+import 'ad_creative_image.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:cached_network_image/cached_network_image.dart';
-import 'package:url_launcher/url_launcher.dart';
 import 'package:visibility_detector/visibility_detector.dart';
 import '../../core/media/media_resolver.dart';
 import '../../core/media/media_source.dart';
@@ -16,6 +15,7 @@ import '../../theme/app_theme.dart';
 import 'ad_video_preloader.dart';
 import 'ad_viewability_detector.dart';
 import 'full_screen_ad_image.dart';
+import 'ad_advertiser_details.dart';
 
 /// Production video ad card.
 ///
@@ -41,6 +41,7 @@ class VideoAdCard extends StatefulWidget {
   /// Full screen only: false when the host draws its own title and call to
   /// action (the interstitial).
   final bool showDetails;
+  final bool showDisclosure;
 
   /// Playback position and length, as the video plays, so a host's countdown
   /// follows the video rather than a clock of its own.
@@ -59,6 +60,7 @@ class VideoAdCard extends StatefulWidget {
     this.exposureKey,
     this.fullScreen = false,
     this.showDetails = true,
+    this.showDisclosure = true,
     this.onProgress,
     this.onCompleted,
     this.onFailed,
@@ -78,6 +80,10 @@ class VideoAdCard extends StatefulWidget {
 class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
   NetworkVideoPlaybackController? _playbackController;
   bool _isInitialized = false;
+  late AdVideoMeasurement _measurement;
+  bool _hasFrame = false;
+  int _seekRevision = 0;
+  bool _routeVisible = true;
 
   /// The video could not be played: the poster stays instead.
   bool _videoFailed = false;
@@ -96,6 +102,7 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _measurement = AdVideoMeasurement(widget.ad);
     WidgetsBinding.instance.addObserver(this);
     _foreground = WidgetsBinding.instance.lifecycleState == null ||
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
@@ -106,9 +113,12 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
   void didChangeDependencies() {
     super.didChangeDependencies();
     _active = AdActivityScope.isActive(context);
+    _routeVisible = ModalRoute.of(context)?.isCurrent ?? true;
     // A full-page ad opens its player as soon as its page is built, not when
     // it is on screen, so it starts on a frame rather than a spinner.
-    if (widget.fullScreen && _playbackController == null) _initPlayer();
+    if (widget.fullScreen && _playbackController == null) {
+      _initPlayer();
+    }
     _syncPlayback();
   }
 
@@ -127,6 +137,14 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
   }
 
   void _pause() {
+    final state = _playbackController?.value;
+    if (state != null) {
+      _measurement.update(
+          duration: state.duration,
+          position: state.position,
+          playing: false,
+          active: false);
+    }
     _playbackController?.pause();
     if (_registered) {
       _registered = false;
@@ -138,9 +156,13 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
   @override
   void didUpdateWidget(covariant VideoAdCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.ad.videoUrl != widget.ad.videoUrl ||
+    if (oldWidget.ad.exposureId != widget.ad.exposureId ||
+        oldWidget.ad.videoUrl != widget.ad.videoUrl ||
         oldWidget.ad.id != widget.ad.id) {
       _pause();
+      _measurement.finish();
+      _measurement = AdVideoMeasurement(widget.ad);
+      _hasFrame = false;
       _playbackController?.removeListener(_onPlayback);
       _playbackController?.dispose();
       _playbackController = null;
@@ -152,11 +174,14 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
   }
 
   void _syncPlayback() {
-    final shouldPlay = _isVisible && _active && _foreground && !_isDisposed;
+    final shouldPlay =
+        _isVisible && _active && _foreground && _routeVisible && !_isDisposed;
     if (shouldPlay && _playbackController == null && !_videoFailed) {
       _initPlayer();
     }
-    if (_playbackController == null || !_isInitialized) return;
+    if (_playbackController == null || !_isInitialized) {
+      return;
+    }
     if (shouldPlay && !_completed) {
       _playbackController!.play();
       if (!_registered) {
@@ -170,7 +195,9 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
   }
 
   void _initPlayer() {
-    if (widget.ad.videoUrl.isEmpty || _videoFailed) return;
+    if (widget.ad.videoUrl.isEmpty || _videoFailed) {
+      return;
+    }
 
     // Opened ahead of time by the screen (Spotlight), if it got here first.
     final preloaded = AdVideoPreloader.instance.take(widget.ad.videoUrl);
@@ -184,7 +211,9 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
         videoUrl: widget.ad.videoUrl,
         thumbnailUrl: widget.ad.imageUrl,
       );
-      if (mediaSource.type != MediaSourceType.networkVideo) return;
+      if (mediaSource.type != MediaSourceType.networkVideo) {
+        return;
+      }
       controller = NetworkVideoPlaybackController(
         mediaSource,
         autoPlay: false,
@@ -205,6 +234,7 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
         return;
       }
       if (failed) {
+        _measurement.failed();
         // The poster stays (or the page stays black without one); the ad
         // never shows a broken player.
         _playbackController = null;
@@ -231,13 +261,31 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
   /// the ad completed once and leaves it on the last frame.
   void _onPlayback() {
     final controller = _playbackController;
-    if (controller == null || _isDisposed || !_isInitialized) return;
+    if (controller == null || _isDisposed || !_isInitialized) {
+      return;
+    }
     final v = controller.value;
+    if (v.isError) _measurement.failed();
+    if (!_hasFrame && v.position > Duration.zero && v.isInitialized) {
+      setState(() => _hasFrame = true);
+    }
+    _measurement.update(
+        duration: v.duration,
+        position: v.position,
+        playing: v.isPlaying,
+        discontinuity: controller.isSeeking ||
+            v.isBuffering ||
+            controller.seekRevision != _seekRevision,
+        active: _isVisible && _active && _foreground && _routeVisible);
+    _seekRevision = controller.seekRevision;
     if (v.duration > Duration.zero) {
       widget.onProgress?.call(v.position, v.duration);
     }
-    if (_completed || !_registered || !VideoAdCard.reachedEnd(v)) return;
+    if (_completed || !_registered || !VideoAdCard.reachedEnd(v)) {
+      return;
+    }
     _completed = true;
+    _measurement.finish();
     _pause();
     AdManager.instance.recordComplete(widget.ad,
         placementZone: widget.placementZone, contextKey: widget.exposureKey);
@@ -248,9 +296,13 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
   /// The reader asked to watch it again.
   Future<void> _replay() async {
     final controller = _playbackController;
-    if (controller == null) return;
+    if (controller == null) {
+      return;
+    }
     await controller.seek(Duration.zero);
-    if (!mounted || _isDisposed) return;
+    if (!mounted || _isDisposed) {
+      return;
+    }
     setState(() => _completed = false);
     _syncPlayback();
   }
@@ -262,6 +314,7 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
         shape: const CircleBorder(side: BorderSide(color: Colors.white24)),
         child: IconButton(
           key: const Key('video_ad_replay'),
+          tooltip: 'Replay advertisement',
           onPressed: _replay,
           iconSize: 32,
           color: Colors.white,
@@ -279,6 +332,7 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     SpotlightMediaCoordinator.instance.removeListener(_onMediaChanged);
     _pause();
+    _measurement.finish();
     _isDisposed = true;
     _playbackController?.removeListener(_onPlayback);
     if (_playbackController != null) {
@@ -292,7 +346,9 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
   }
 
   void _onVisibilityChanged(VisibilityInfo info) {
-    if (_isDisposed || !mounted) return;
+    if (_isDisposed || !mounted) {
+      return;
+    }
 
     final nowVisible = info.visibleFraction >= 0.7;
     if (nowVisible != _isVisible) {
@@ -305,21 +361,8 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
   }
 
   Future<void> _handleTap() async {
-    HapticFeedback.selectionClick();
-    AdManager.instance
-        .recordClick(widget.ad, placementZone: widget.placementZone);
-
-    final uri = Uri.tryParse(widget.ad.destinationUrl.trim());
-    if (widget.ad.destinationUrl.trim().isEmpty || uri == null) return;
-    // canLaunchUrl is advisory and answers false whenever package visibility
-    // hides the handler; try the launch and fall back to the in-app browser.
-    try {
-      final launched =
-          await launchUrl(uri, mode: LaunchMode.externalApplication);
-      if (!launched) await launchUrl(uri, mode: LaunchMode.inAppBrowserView);
-    } catch (e) {
-      debugPrint('[VideoAd] could not open destination: $e');
-    }
+    await AdManager.instance
+        .openAd(widget.ad, placementZone: widget.placementZone);
   }
 
   void _toggleMute() {
@@ -330,37 +373,47 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
   }
 
   Widget _muteButton() {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(20),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 8, sigmaY: 8),
-        child: InkWell(
-          key: const Key('video_ad_mute'),
-          onTap: _toggleMute,
-          borderRadius: BorderRadius.circular(20),
-          child: Container(
-            padding: const EdgeInsets.all(8),
-            decoration: BoxDecoration(
-              color: Colors.black.withValues(alpha: 0.6),
-              shape: BoxShape.circle,
-              border: Border.all(color: Colors.white24, width: 0.8),
-            ),
-            child: Icon(
-              _playbackController!.value.isMuted
-                  ? Icons.volume_off_rounded
-                  : Icons.volume_up_rounded,
-              color: Colors.white,
-              size: 18,
-            ),
-          ),
-        ),
-      ),
+    return IconButton.filled(
+      key: const Key('video_ad_mute'),
+      tooltip: _playbackController!.value.isMuted
+          ? 'Unmute advertisement'
+          : 'Mute advertisement',
+      style: IconButton.styleFrom(
+          backgroundColor: const Color(0xFF242424),
+          foregroundColor: Colors.white,
+          minimumSize: const Size(48, 48)),
+      onPressed: _toggleMute,
+      icon: Icon(_playbackController!.value.isMuted
+          ? Icons.volume_off_rounded
+          : Icons.volume_up_rounded),
     );
   }
 
-  /// The playing video over the whole page. Close to the page's ratio it
-  /// fills it (trimming at most a sliver); far from it, it is shown whole
-  /// over a blurred copy of the poster, so nothing important is cut off.
+  /// Only the complete foreground creative contributes to visibility.
+  Widget _measuredVideo(NetworkVideoPlaybackController controller,
+      {BoxFit fit = BoxFit.contain}) {
+    final video = VideoPlayerWidget(
+        controller: controller,
+        fit: fit,
+        showControls: false,
+        fillViewport: widget.fullScreen && fit == BoxFit.cover);
+    if (!_hasFrame) return video;
+    return LayoutBuilder(builder: (context, c) {
+      final ratio = controller.value.aspectRatio;
+      if (!c.hasBoundedWidth || !c.hasBoundedHeight || ratio <= 0) {
+        return AdPaintedCreative(child: video);
+      }
+      final size = fit == BoxFit.contain
+          ? applyBoxFit(BoxFit.contain, Size(ratio, 1), c.biggest).destination
+          : c.biggest;
+      return Align(
+          child: SizedBox(
+              width: size.width,
+              height: size.height,
+              child: AdPaintedCreative(child: video)));
+    });
+  }
+
   Widget _fullScreenVideo(NetworkVideoPlaybackController controller) {
     return LayoutBuilder(builder: (context, c) {
       final pageRatio = c.maxHeight > 0 && c.maxWidth.isFinite
@@ -368,112 +421,53 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
           : 0.0;
       final fill =
           FullScreenAdImage.videoFills(controller.value.aspectRatio, pageRatio);
-      final video = IgnorePointer(
-        child: VideoPlayerWidget(
-          key: Key(fill ? 'video_ad_fill' : 'video_ad_whole'),
-          controller: controller,
-          fit: fill ? BoxFit.cover : BoxFit.contain,
-          showControls: false,
+      return ClipRect(
+        child: IgnorePointer(
+          child: _measuredVideo(controller,
+              fit: fill ? BoxFit.cover : BoxFit.contain),
         ),
-      );
-      if (fill || widget.ad.imageUrl.isEmpty) return video;
-      return Stack(
-        fit: StackFit.expand,
-        children: [
-          IgnorePointer(
-            child: ImageFiltered(
-              imageFilter: ImageFilter.blur(sigmaX: 32, sigmaY: 32),
-              child: CachedNetworkImage(
-                imageUrl: widget.ad.imageUrl,
-                fit: BoxFit.cover,
-                color: Colors.black.withValues(alpha: 0.5),
-                colorBlendMode: BlendMode.darken,
-                errorWidget: (_, __, ___) => const SizedBox.shrink(),
-              ),
-            ),
-          ),
-          video,
-        ],
       );
     });
   }
 
-  Widget _fullScreenDetails(BuildContext context) {
-    final bottom = MediaQuery.paddingOf(context).bottom;
-    final host = Uri.tryParse(widget.ad.destinationUrl.trim())?.host ?? '';
-    final title = widget.ad.title.trim();
-    return Container(
-      key: const Key('video_ad_details'),
-      padding: EdgeInsets.fromLTRB(16, 56, 16, bottom + 16),
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.bottomCenter,
-          end: Alignment.topCenter,
-          colors: [
-            Colors.black.withValues(alpha: 0.85),
-            Colors.black.withValues(alpha: 0.0),
-          ],
-        ),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (title.isNotEmpty)
-            Text(
-              title,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 18,
-                fontWeight: FontWeight.w800,
-                height: 1.25,
-              ),
-            ),
-          const SizedBox(height: 4),
-          Text(
-            host.isNotEmpty ? 'Sponsored · $host' : 'Sponsored',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              color: Colors.white70,
-              fontSize: 12.5,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          if (widget.ad.destinationUrl.trim().isNotEmpty) ...[
-            const SizedBox(height: 12),
-            SizedBox(
-              width: double.infinity,
-              child: ElevatedButton(
+  Widget _fullScreenDetails() {
+    final title = advertiserTitle(widget.ad);
+    final hasTitle = title.isNotEmpty &&
+        !const {'sponsored promotion', 'sponsored partner'}
+            .contains(title.toLowerCase());
+    final hasDestination = widget.ad.hasDestination;
+    if (!hasTitle && !hasDestination) return const SizedBox.shrink();
+    final label = Text(hasTitle ? title : 'Learn more',
+        maxLines: 1, overflow: TextOverflow.ellipsis);
+    return SafeArea(
+      top: false,
+      minimum: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+      child: Align(
+        alignment: Alignment.bottomLeft,
+        child: hasDestination
+            ? TextButton.icon(
                 key: const Key('video_ad_cta'),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: AppColors.primary,
-                  foregroundColor: Colors.white,
-                  elevation: 0,
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
+                style: TextButton.styleFrom(
+                    backgroundColor: const Color(0xdd18252c),
+                    foregroundColor: Colors.white,
+                    minimumSize: const Size(48, 48)),
+                onPressed: _handleTap,
+                icon: const Icon(Icons.open_in_new, size: 16),
+                label: label,
+              )
+            : IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                      color: const Color(0xdd18252c),
+                      borderRadius: BorderRadius.circular(16)),
+                  child: Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: DefaultTextStyle(
+                        style: const TextStyle(color: Colors.white),
+                        child: label),
                   ),
                 ),
-                onPressed: _handleTap,
-                child: const Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      'Learn More',
-                      style:
-                          TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
-                    ),
-                    SizedBox(width: 6),
-                    Icon(Icons.arrow_forward_rounded, size: 16),
-                  ],
-                ),
               ),
-            ),
-          ],
-        ],
       ),
     );
   }
@@ -481,7 +475,8 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
   Widget _buildFullScreen(BuildContext context) {
     final top = MediaQuery.paddingOf(context).top;
     final controller = _playbackController;
-    final playing = _isInitialized && controller != null && !_videoFailed;
+    final playing =
+        _isInitialized && controller != null && !_videoFailed && _hasFrame;
     return AdViewabilityDetector(
       ad: widget.ad,
       placementZone: widget.placementZone,
@@ -498,22 +493,30 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
             child: Stack(
               fit: StackFit.expand,
               children: [
-                if (playing)
-                  _fullScreenVideo(controller)
-                // The poster, by the same fill rule, until the video plays.
-                else if (widget.ad.imageUrl.isNotEmpty)
-                  FullScreenAdImage(imageUrl: widget.ad.imageUrl)
-                else
-                  const Center(
-                    child: CircularProgressIndicator(color: Colors.white70),
+                if (_isInitialized && controller != null && !_videoFailed)
+                  Positioned.fill(
+                    key: const Key('video_ad_media_viewport'),
+                    child: _fullScreenVideo(controller),
                   ),
+                if (!playing && widget.ad.imageUrl.isNotEmpty)
+                  FullScreenAdImage(
+                      imageUrl: widget.ad.imageUrl, extendEdges: false)
+                else if (!playing)
+                  const Center(
+                      child: CircularProgressIndicator(color: Colors.white70)),
                 if (widget.showDetails)
                   Positioned(
+                    key: const Key('video_ad_details'),
                     left: 0,
                     right: 0,
                     bottom: 0,
-                    child: _fullScreenDetails(context),
+                    child: _fullScreenDetails(),
                   ),
+                if (widget.showDisclosure)
+                  Positioned(
+                      top: top + 14,
+                      left: 16,
+                      child: const AdBadge(label: 'Sponsored')),
                 if (playing && _completed) _replayButton(),
                 // Under the host's Skip / Close row at the top right.
                 if (playing)
@@ -528,7 +531,9 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.fullScreen) return _buildFullScreen(context);
+    if (widget.fullScreen) {
+      return _buildFullScreen(context);
+    }
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return AdViewabilityDetector(
@@ -571,14 +576,11 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
                     children: [
                       // Video Player Surface or Poster Image
                       if (_isInitialized && _playbackController != null)
-                        VideoPlayerWidget(
-                          controller: _playbackController!,
-                          showControls: false,
-                        )
+                        _measuredVideo(_playbackController!)
                       else
-                        CachedNetworkImage(
+                        AdCreativeImage(
                           imageUrl: widget.ad.imageUrl,
-                          fit: BoxFit.cover,
+                          fit: BoxFit.contain,
                           placeholder: (context, url) => Container(
                             color: isDark ? Colors.white10 : AppColors.chipBg,
                             child: const Center(
@@ -618,43 +620,10 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
                       ),
 
                       // Top-Left "Sponsored" Badge
-                      Positioned(
-                        top: 12,
-                        left: 12,
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(20),
-                          child: BackdropFilter(
-                            filter: ImageFilter.blur(sigmaX: 8, sigmaY: 8),
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 10, vertical: 5),
-                              decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: 0.65),
-                                borderRadius: BorderRadius.circular(20),
-                                border: Border.all(
-                                    color: Colors.white24, width: 0.8),
-                              ),
-                              child: const Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(Icons.videocam_rounded,
-                                      color: Colors.amber, size: 14),
-                                  SizedBox(width: 5),
-                                  Text(
-                                    'SPONSORED VIDEO',
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 10.5,
-                                      fontWeight: FontWeight.w800,
-                                      letterSpacing: 0.6,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
+                      const Positioned(
+                          top: 12,
+                          left: 12,
+                          child: AdBadge(label: 'Sponsored video')),
 
                       // Top-Right Actions: Mute button & Share button
                       Positioned(
@@ -665,34 +634,7 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
                           children: [
                             if (_isInitialized &&
                                 _playbackController != null) ...[
-                              ClipRRect(
-                                borderRadius: BorderRadius.circular(20),
-                                child: BackdropFilter(
-                                  filter:
-                                      ImageFilter.blur(sigmaX: 8, sigmaY: 8),
-                                  child: InkWell(
-                                    onTap: _toggleMute,
-                                    borderRadius: BorderRadius.circular(20),
-                                    child: Container(
-                                      padding: const EdgeInsets.all(7),
-                                      decoration: BoxDecoration(
-                                        color:
-                                            Colors.black.withValues(alpha: 0.6),
-                                        shape: BoxShape.circle,
-                                        border: Border.all(
-                                            color: Colors.white24, width: 0.8),
-                                      ),
-                                      child: Icon(
-                                        _playbackController!.value.isMuted
-                                            ? Icons.volume_off_rounded
-                                            : Icons.volume_up_rounded,
-                                        color: Colors.white,
-                                        size: 16,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
+                              _muteButton(),
                               const SizedBox(width: 8),
                             ],
                           ],
@@ -702,7 +644,7 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
                   ),
                 ),
 
-                // Card Body & Call To Action
+                // Card details
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
                   child: Column(
@@ -734,40 +676,6 @@ class _VideoAdCardState extends State<VideoAdCard> with WidgetsBindingObserver {
                           fontWeight: FontWeight.w500,
                           color: isDark ? Colors.white60 : AppColors.textMuted,
                         ),
-                      ),
-                      const SizedBox(height: 12),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: ElevatedButton(
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: AppColors.primary,
-                                foregroundColor: Colors.white,
-                                elevation: 0,
-                                padding:
-                                    const EdgeInsets.symmetric(vertical: 10),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                              ),
-                              onPressed: _handleTap,
-                              child: const Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  Text(
-                                    'Learn More',
-                                    style: TextStyle(
-                                      fontWeight: FontWeight.w700,
-                                      fontSize: 13.5,
-                                    ),
-                                  ),
-                                  SizedBox(width: 6),
-                                  Icon(Icons.arrow_forward_rounded, size: 15),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ],
                       ),
                     ],
                   ),

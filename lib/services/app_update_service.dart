@@ -79,7 +79,7 @@ class AppUpdateService {
             ),
             onPressed: () {
               Navigator.of(dialogContext).pop();
-              unawaited(openPlayStore());
+              unawaited(openPlayStore().then<void>((_) {}));
             },
             child: Text(telugu ? 'అప్‌డేట్ చేయండి' : 'Update'),
           ),
@@ -89,19 +89,20 @@ class AppUpdateService {
   }
 
   /// The app's Play Store page: the Play app when present, else the web.
-  Future<void> openPlayStore() async {
+  Future<bool> openPlayStore() async {
     final market = Uri.parse('market://details?id=$packageName');
     final web = Uri.parse(
         'https://play.google.com/store/apps/details?id=$packageName');
     try {
       if (await launchUrl(market, mode: LaunchMode.externalApplication)) {
-        return;
+        return true;
       }
     } catch (_) {}
     try {
-      await launchUrl(web, mode: LaunchMode.externalApplication);
+      return await launchUrl(web, mode: LaunchMode.externalApplication);
     } catch (e) {
       debugPrint('[AppUpdate] could not open Play Store: $e');
+      return false;
     }
   }
 }

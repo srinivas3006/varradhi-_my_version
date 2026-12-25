@@ -1,3 +1,7 @@
+import 'package:vaaradhi/state/app_state.dart';
+import 'package:vaaradhi/core/network/dio_client.dart';
+import 'package:visibility_detector/visibility_detector.dart';
+import 'ad_experience_test.dart' as fixture;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vaaradhi/core/ads/ad_event_queue.dart';
@@ -6,16 +10,15 @@ import 'package:vaaradhi/widgets/ads/breaking_strip_ad_widget.dart';
 import 'package:vaaradhi/widgets/ads/bottom_sticky_ad_banner.dart';
 import 'package:vaaradhi/widgets/ads/rotating_breaking_strip.dart';
 
-AdBanner _ad(String id, {String? dest}) => AdBanner.fromJson({
-      'id': id,
-      'title': 'Ad $id',
-      'image_url': '',
-      'destination_url': dest ?? 'https://example.com/$id',
-      'ad_type': 'breaking_strip',
-    });
+AdBanner _ad(String id, {String? dest}) => fixture
+    .offer('breaking_strip', 'feed',
+        destination: dest ?? 'https://example.com/$id')
+    .copyWith(id: id, imageUrl: '');
 
 Future<void> _pump(WidgetTester tester, Widget child) => tester.pumpWidget(
-      MaterialApp(home: Scaffold(body: Align(alignment: Alignment.topCenter, child: child))),
+      MaterialApp(
+          home: Scaffold(
+              body: Align(alignment: Alignment.topCenter, child: child))),
     );
 
 /// Tears the tree down and clears the AdEventQueue singleton.
@@ -37,8 +40,18 @@ Future<void> _teardown(WidgetTester tester) async {
 }
 
 void main() {
+  final previous = ApiClient.instance.dio.httpClientAdapter;
+  setUp(() {
+    AppState.instance.deviceId = 'strip-sticky-controlled';
+    AppState.instance.authToken = null;
+    AppState.instance.hasValidLocation = false;
+    ApiClient.instance.dio.httpClientAdapter = fixture.TraceApi();
+    VisibilityDetectorController.instance.updateInterval = Duration.zero;
+  });
+  tearDown(() => ApiClient.instance.dio.httpClientAdapter = previous);
   group('RotatingBreakingStrip', () {
-    testWidgets('a single creative renders without starting a timer', (tester) async {
+    testWidgets('a single creative renders without starting a timer',
+        (tester) async {
       await _pump(tester, RotatingBreakingStrip(ads: [_ad('a')]));
       expect(find.byType(BreakingStripAdWidget), findsOneWidget);
       await _teardown(tester);
@@ -59,8 +72,9 @@ void main() {
         ),
       );
 
-      BreakingStripAdWidget shown() =>
-          tester.widgetList<BreakingStripAdWidget>(find.byType(BreakingStripAdWidget)).last;
+      BreakingStripAdWidget shown() => tester
+          .widgetList<BreakingStripAdWidget>(find.byType(BreakingStripAdWidget))
+          .last;
       expect(shown().ad.id, 'a');
 
       await tester.pump(const Duration(seconds: 1));
@@ -77,7 +91,8 @@ void main() {
   });
 
   group('clickability', () {
-    testWidgets('strip does not ripple when there is nowhere to go', (tester) async {
+    testWidgets('strip does not ripple when there is nowhere to go',
+        (tester) async {
       await _pump(tester, BreakingStripAdWidget(ad: _ad('a', dest: '')));
       expect(tester.widget<InkWell>(find.byType(InkWell).first).onTap, isNull);
       await _teardown(tester);
@@ -85,17 +100,21 @@ void main() {
 
     testWidgets('strip is tappable when it has a destination', (tester) async {
       await _pump(tester, BreakingStripAdWidget(ad: _ad('a')));
-      expect(tester.widget<InkWell>(find.byType(InkWell).first).onTap, isNotNull);
+      expect(
+          tester.widget<InkWell>(find.byType(InkWell).first).onTap, isNotNull);
       await _teardown(tester);
     });
 
-    testWidgets('sticky banner does not ripple without a destination', (tester) async {
+    testWidgets('sticky banner does not ripple without a destination',
+        (tester) async {
       await _pump(tester, BottomStickyAdBanner(ad: _ad('a', dest: '')));
       final fill = tester.widget<InkWell>(
-        find.descendant(
-          of: find.byType(Stack),
-          matching: find.byType(InkWell),
-        ).first,
+        find
+            .descendant(
+              of: find.byType(Stack),
+              matching: find.byType(InkWell),
+            )
+            .first,
       );
       expect(fill.onTap, isNull);
       await _teardown(tester);

@@ -10,6 +10,7 @@ enum SpotlightType {
   ad,
   poster,
   infoCard,
+  quote,
   shimmer,
   poll;
 
@@ -52,6 +53,7 @@ class SpotlightItem {
   final String? mediaUrl;
   final AdBanner? adBanner;
   final Poll? poll;
+  final String? quoteText;
 
   const SpotlightItem({
     required this.id,
@@ -64,7 +66,26 @@ class SpotlightItem {
     this.mediaUrl,
     this.adBanner,
     this.poll,
+    this.quoteText,
   });
+
+  /// A compact offer belongs to this story and never gets a pager index.
+  SpotlightItem withRail(AdBanner? rail) {
+    assert(article != null);
+    return SpotlightItem(
+      id: id,
+      type: type,
+      article: article,
+      imageUrls: imageUrls,
+      title: title,
+      mediaUrl: mediaUrl,
+      adBanner: rail,
+      posterPageIndex: posterPageIndex,
+      posterPageCount: posterPageCount,
+      poll: poll,
+      quoteText: quoteText,
+    );
+  }
 
   factory SpotlightItem.standard(NewsArticle article) {
     return SpotlightItem(

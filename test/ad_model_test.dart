@@ -47,7 +47,7 @@ void main() {
       final ad = AdBanner.fromJson(json);
 
       expect(ad.id, 'ad_minimal');
-      expect(ad.title, 'Sponsored Promotion');
+      expect(ad.title, 'Sponsored');
       expect(ad.imageUrl, '');
       expect(ad.videoUrl, '');
       expect(ad.destinationUrl, '');

@@ -4,6 +4,7 @@ import 'package:vaaradhi/services/ad_manager.dart';
 import 'package:vaaradhi/core/ads/ad_event_queue.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   group('AdManager Tests', () {
     late AdManager manager;
 
@@ -174,41 +175,39 @@ void main() {
       expect(manager.canShowInterstitial(), isTrue);
     });
 
-    test('recordImpression deduplicates emissions for identical exposure keys',
-        () {
+    test('legacy ad-ID-only impressions are rejected regardless of UI key', () {
       manager.recordImpression(adA,
           placementZone: 'feed', contextKey: 'slot_1');
-      expect(AdEventQueue.instance.pendingCount, 1);
+      expect(AdEventQueue.instance.pendingCount, 0);
 
       // Second call with same key must be ignored
       manager.recordImpression(adA,
           placementZone: 'feed', contextKey: 'slot_1');
-      expect(AdEventQueue.instance.pendingCount, 1);
+      expect(AdEventQueue.instance.pendingCount, 0);
 
-      // Different exposure key -> recorded
+      // A UI key cannot replace a backend exposure ID
       manager.recordImpression(adA,
           placementZone: 'feed', contextKey: 'slot_2');
-      expect(AdEventQueue.instance.pendingCount, 2);
+      expect(AdEventQueue.instance.pendingCount, 0);
     });
 
-    test('recordViewability deduplicates emissions for identical exposure keys',
-        () {
+    test('legacy ad-ID-only viewability is rejected', () {
       manager.recordViewability(adA,
           placementZone: 'feed', contextKey: 'slot_1');
-      expect(AdEventQueue.instance.pendingCount, 1);
+      expect(AdEventQueue.instance.pendingCount, 0);
 
       // Repeated notification ignored
       manager.recordViewability(adA,
           placementZone: 'feed', contextKey: 'slot_1');
-      expect(AdEventQueue.instance.pendingCount, 1);
+      expect(AdEventQueue.instance.pendingCount, 0);
     });
 
-    test('recordClick, recordDismiss, and recordSkip enqueue events', () {
+    test('legacy interactions cannot enqueue v1 events', () {
       manager.recordClick(adA, placementZone: 'feed');
       manager.recordDismiss(adA, placementZone: 'feed');
       manager.recordSkip(adA, placementZone: 'feed');
 
-      expect(AdEventQueue.instance.pendingCount, 3);
+      expect(AdEventQueue.instance.pendingCount, 0);
     });
   });
 }

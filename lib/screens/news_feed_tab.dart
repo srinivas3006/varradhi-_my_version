@@ -1,4 +1,11 @@
+import '../core/navigation/poll_route_observer.dart';
+import '../core/ads/ad_opportunity.dart';
+import '../core/ads/ad_host_capabilities.dart';
+import '../widgets/ads/indexed_ad_boundary.dart';
 import 'dart:async';
+import 'dart:convert';
+import 'package:crypto/crypto.dart' show sha256;
+import 'package:uuid/uuid.dart';
 import 'dart:ui' as dart_ui;
 import 'package:flutter/material.dart';
 import '../core/navigation/app_navigator.dart';
@@ -12,6 +19,9 @@ import 'news_detail_screen.dart';
 import 'search_screen.dart';
 import 'live_news_screen.dart';
 import '../services/api_service.dart';
+import '../services/news_connection.dart';
+import '../services/dio_client.dart';
+import 'package:dio/dio.dart' show DioException;
 import 'package:cached_network_image/cached_network_image.dart';
 import '../models/ad_banner.dart';
 import '../widgets/ads/unified_ad_widget.dart';
@@ -31,7 +41,6 @@ import '../services/poll_exposure.dart';
 import '../repositories/home_feed_repository.dart';
 import '../repositories/most_viewed_repository.dart';
 import '../core/ads/home_ads.dart';
-import '../core/ads/ad_insertion.dart' show AdFrequencyPolicy;
 import '../services/analytics_queue.dart';
 import '../services/content_analytics.dart';
 import 'profile_tab.dart';
@@ -49,7 +58,41 @@ class NewsFeedTab extends StatefulWidget {
   State<NewsFeedTab> createState() => _NewsFeedTabState();
 }
 
-class _NewsFeedTabState extends State<NewsFeedTab> {
+class _NewsFeedTabState extends State<NewsFeedTab>
+    with WidgetsBindingObserver, RouteAware {
+  ModalRoute<dynamic>? _pollRoute;
+  int _pollRequestSequence = 0;
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    if (_pollRoute != route) {
+      pollRouteObserver.unsubscribe(this);
+      _pollRoute = route;
+      if (route != null) pollRouteObserver.subscribe(this, route);
+    }
+  }
+
+  @override
+  void didPopNext() {
+    unawaited(_loadPoll(_generation));
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _homeRecovery.resume();
+      _latestRecovery.resume();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      _homeRecovery.pause();
+      _latestRecovery.pause();
+    }
+    if (state == AppLifecycleState.resumed && (_pollRoute?.isCurrent ?? true)) {
+      unawaited(_loadPoll(_generation));
+    }
+  }
+
   // Home loads news from exactly two endpoints:
   //   GET /api/v1/feed/home/  — For You, Near You, and the hero's source
   //   GET /api/v1/feed/       — the Latest list, paged by meta.next
@@ -72,7 +115,10 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
 
   /// The last `/feed/home/` refresh failed; what is shown is the cached copy.
   bool _homeFailed = false;
-  Timer? _homeRetryTimer;
+  late final _homeRecovery =
+      NewsRecovery(() => unawaited(_loadHome(_generation, forceRefresh: true)));
+  late final _latestRecovery =
+      NewsRecovery(() => unawaited(_loadLatest(reset: true)));
 
   /// From `/feed/`: the Latest list and the exact `meta.next` of its last
   /// page (null = no more).
@@ -99,6 +145,7 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
 
   /// The ticker strip's own pool. It holds a fixed place above the feed and
   /// rotates through these, so they are kept out of the in-feed ad pool.
+  final _adOpportunities = AdOpportunity(AdHostCapabilities.home);
   List<AdBanner> get _breakingStripAds => HomeAds.breakingStrip(_feedAds);
 
   /// The `home_top` ad of this Home load (one; the next load shows the next
@@ -107,6 +154,21 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
   static int _homeTopRotation = 0;
 
   /// A strip sits under the app bar: home_top's, else the breaking strip.
+  final _floatingHeaderKey = GlobalKey();
+  double? _floatingHeaderHeight;
+  void _measureFloatingHeader() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final box = _floatingHeaderKey.currentContext?.findRenderObject();
+      if (box is! RenderBox || !box.hasSize) return;
+      final height = box.size.height;
+      if (_floatingHeaderHeight == null ||
+          (height - _floatingHeaderHeight!).abs() > .5) {
+        setState(() => _floatingHeaderHeight = height);
+      }
+    });
+  }
+
   bool get _topStripShown => _homeTopAd != null || _breakingStripAds.isNotEmpty;
   Map<String, dynamic>? _dailyQuote;
   String? get _feedLang => AppState.instance.contentLanguage;
@@ -121,15 +183,25 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
   /// older page still in flight is dropped.
   int _latestGeneration = 0;
 
-  /// Who is reading: the personalized Home belongs to one account.
+  final _temporaryViewer = const Uuid().v4();
+
+  /// The session is restored before the profile, even on an offline launch.
   String get _viewer {
     final app = AppState.instance;
     if (!app.isLoggedIn) return 'guest';
+    final session = app.sessionId;
+    if (session != null && session.isNotEmpty) {
+      return 'session:${sha256.convert(utf8.encode(session))}';
+    }
     final id = app.userId;
-    return (id != null && id.isNotEmpty) ? 'user:$id' : 'user';
+    if (id != null && id.isNotEmpty) return 'user:$id';
+    // The account profile may still be loading. Never share a generic
+    // authenticated cache between two different sessions.
+    return 'temporary:$_temporaryViewer:${app.accountEpoch}';
   }
 
   String get _homeIdentity => [
+        ApiService.pollContextKey,
         _viewer,
         AppState.instance.contentLanguage,
         AppState.instance.stateName,
@@ -155,8 +227,10 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
     _identity = identity;
     final generation = ++_generation;
     ++_latestGeneration;
-    _homeRetryTimer?.cancel();
+    _homeRecovery.reset();
+    _latestRecovery.reset();
     setState(() {
+      _poll = null;
       _forYou = [];
       _nearYou = [];
       _mostViewed = [];
@@ -179,6 +253,7 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _identity = _homeIdentity;
     AppState.instance.addListener(_onAppStateChanged);
     AnalyticsQueue.instance.start();
@@ -200,10 +275,14 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    pollRouteObserver.unsubscribe(this);
     AppState.instance.removeListener(_onAppStateChanged);
-    _homeRetryTimer?.cancel();
+    _homeRecovery.dispose();
+    _latestRecovery.dispose();
     _mostViewedRetryTimer?.cancel();
     _breakingNewsController.dispose();
+    _adOpportunities.dispose();
     super.dispose();
   }
 
@@ -211,6 +290,7 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
   /// place is shown first; the network answer replaces it only on success.
   Future<void> _loadHome(int generation, {bool forceRefresh = false}) async {
     final app = AppState.instance;
+    _homeRecovery.loading();
     final repo = HomeFeedRepository.instance;
     final viewer = _viewer;
 
@@ -233,6 +313,7 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
       }
     }
 
+    if (!mounted || generation != _generation) return;
     final fresh = await repo.fetch(
       viewer: viewer,
       lang: _feedLang,
@@ -251,18 +332,13 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
         _homeLoaded = true;
         _homeFailed = true;
       });
-      if (repo.lastFailureStatus == 429) {
-        // Throttled: try once more a little later, still keeping the cache.
-        _homeRetryTimer?.cancel();
-        _homeRetryTimer = Timer(const Duration(seconds: 30), () {
-          if (mounted && generation == _generation) {
-            _loadHome(generation, forceRefresh: true);
-          }
-        });
+      final status = repo.lastFailureStatus;
+      if (status == null || status >= 500 || status == 429 || status == 408) {
+        _homeRecovery.failed(cooldown: repo.retryDelay);
       }
       return;
     }
-
+    _homeRecovery.reset();
     setState(() {
       _forYou = fresh.personalized;
       _nearYou = fresh.local;
@@ -283,6 +359,7 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
   /// otherwise the next page from `meta.next`, exactly as the server sent it.
   Future<void> _loadLatest({bool reset = false}) async {
     if (!reset && (_latestLoading || !_latestHasMore)) return;
+    if (reset) _latestRecovery.loading();
     final generation = reset ? ++_latestGeneration : _latestGeneration;
     final next = reset ? null : _latestNext;
     if (mounted) setState(() => _latestLoading = true);
@@ -304,6 +381,7 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
         category: _selectedCategory,
       );
       if (!mounted || generation != _latestGeneration) return;
+      _latestRecovery.reset();
       // Newest first within each page. /feed/ is not date-ordered even
       // without location; a later page is sorted on its own and added
       // below, so stories already on screen never jump.
@@ -335,6 +413,16 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
           _latestLoaded = true;
           _latestFailed = true;
         });
+        final response = e is DioException ? e.response : null;
+        final status = response?.statusCode;
+        if (reset &&
+            (status == null ||
+                status >= 500 ||
+                status == 429 ||
+                status == 408)) {
+          _latestRecovery.failed(
+              cooldown: status == 429 ? ApiClient.retryDelay(response!) : null);
+        }
       }
     } finally {
       if (mounted && generation == _latestGeneration) {
@@ -345,7 +433,7 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
 
   /// The non-news widgets, in parallel. Each hides itself on failure.
   void _loadWidgets(int generation, {bool forceRefresh = false}) {
-    _loadFeedAds(generation, forceRefresh: forceRefresh);
+    _adOpportunities.reset();
     _loadHomeTopAd(generation);
     _loadPoll(generation);
     _loadPosters(generation);
@@ -440,12 +528,15 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
   }
 
   Future<void> _loadPoll(int generation) async {
+    final sequence = ++_pollRequestSequence;
     try {
       final polls = await ApiService.instance.getPolls();
       // Only a poll the reader has not voted on or seen too often.
       await PollExposure.instance.ready();
       final eligible = PollExposure.instance.eligible(polls);
-      if (mounted && generation == _generation) {
+      if (mounted &&
+          generation == _generation &&
+          sequence == _pollRequestSequence) {
         setState(() => _poll = eligible.isNotEmpty ? eligible.first : null);
       }
     } catch (_) {}
@@ -478,16 +569,18 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
     if (!mounted || generation != _generation) return;
     setState(() =>
         _homeTopAd = ads.isEmpty ? null : ads[_homeTopRotation++ % ads.length]);
+    if (ads.isEmpty) await _loadFeedAds(generation);
   }
 
-  /// The one `/ads/` request of this Home load. Inline slots, the breaking
-  /// strip and HomeScreen's bottom sticky banner all read this response.
-  Future<void> _loadFeedAds(int generation, {bool forceRefresh = false}) async {
+  /// Shared feed inventory for inline slots and the breaking strip.
+  /// HomeScreen's sticky banner requests a separate format-specific decision.
+  Future<void> _loadFeedAds(int generation) async {
     try {
-      final response = await AdRepository.instance.getAds(
+      final response = await AdRepository.instance.decision(
+        slot: 'home_breaking_strip',
+        adType: 'breaking_strip',
         placementZone: 'feed',
         scope: 'main',
-        forceRefresh: forceRefresh,
       );
       if (mounted && generation == _generation && response.data != null) {
         setState(() => _feedAds = response.data!);
@@ -516,7 +609,8 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
       'mode': HomeFeedRepository.instance.prefersLite ? 'lite' : 'full',
     }));
     AdDeliveryService.instance.resetSession();
-    _homeRetryTimer?.cancel();
+    _homeRecovery.reset();
+    _latestRecovery.reset();
     _loadWidgets(generation, forceRefresh: true);
     await Future.wait([
       _loadHome(generation, forceRefresh: true),
@@ -538,6 +632,7 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
   void _selectCategory(String? slug) {
     setState(() {
       _selectedCategory = slug;
+      _adOpportunities.reset();
       // Drop the previous list at once: it used to stay on screen until the
       // new page arrived — and for good when that request failed — so the
       // chip was on but the news was still "All" or the last category.
@@ -1481,7 +1576,18 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
         const SizedBox(height: 16),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: PollCard(poll: _poll!),
+          child: PollCard(
+            key: ValueKey('home_poll_${_poll!.id}'),
+            poll: _poll!,
+            onChanged: (fresh) {
+              ++_pollRequestSequence;
+              setState(() => _poll = fresh.closed ? null : fresh);
+            },
+            onUnavailable: () {
+              setState(() => _poll = null);
+              unawaited(_loadPoll(_generation));
+            },
+          ),
         ),
       ],
       if (_posters.isNotEmpty) ...[
@@ -1503,6 +1609,8 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
     required Color borderColor,
     required EdgeInsets padding,
     required bool showSpinner,
+    int organicOffset = 0,
+    int? organicTotal,
   }) {
     return SliverPadding(
       padding: padding,
@@ -1528,9 +1636,18 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
                   'home_${_identity}_${_latestGeneration}_${item.stableKey}',
             );
           }
-          return ImpressionTracker(
-            story: item.content!,
-            child: _buildFeedArticleCard(item, cardColor, borderColor),
+          return IndexedAdBoundary(
+            key: ValueKey(
+                'home_boundary_${_identity}_${_latestGeneration}_${item.stableKey}'),
+            controller: _adOpportunities,
+            requestEnabled: !_latestLoading,
+            index: organicOffset + index + 1,
+            total: organicTotal ?? items.length,
+            language: item.content!.language,
+            category: _selectedCategory ?? item.content!.category,
+            child: ImpressionTracker(
+                story: item.content!,
+                child: _buildFeedArticleCard(item, cardColor, borderColor)),
           );
         },
       ),
@@ -2147,6 +2264,7 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
 
   @override
   Widget build(BuildContext context) {
+    _measureFloatingHeader();
     final heroItems = _heroStories();
     // Newest first, fresh-first, and nothing the hero already shows.
     final forYou = homeForYouStories(_forYou, heroItems);
@@ -2263,8 +2381,9 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
                       // The header floats over the list, so the spinner starts
                       // below it (and below the breaking strip when shown);
                       // from the very top it appeared hidden behind the header.
-                      edgeOffset: MediaQuery.of(context).padding.top +
-                          (_topStripShown ? 118 : 68),
+                      edgeOffset: _floatingHeaderHeight ??
+                          (MediaQuery.of(context).padding.top +
+                              (_topStripShown ? 118 : 68)),
                       displacement: 32,
                       child: NotificationListener<ScrollNotification>(
                         onNotification: (ScrollNotification scrollInfo) {
@@ -2288,20 +2407,13 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
                                 : Colors.black.withValues(alpha: 0.05);
                             // Inline slots take what the strip and the bottom
                             // sticky banner do not — all from the one /ads/ call.
-                            final inlineAds = HomeAds.inline(_feedAds);
-
-                            final presentationItems = recommended.isNotEmpty
-                                ? AdManager.instance
-                                    .buildFeedPresentation<NewsArticle>(
-                                    contentItems: recommended,
-                                    adsPool: inlineAds,
-                                    // As set in the admin: every
-                                    // display_frequency stories, no cap.
-                                    policy: AdFrequencyPolicy.home,
-                                    contentKey: (article) =>
-                                        '${article.contentKind}:${article.id}',
-                                  )
-                                : <FeedPresentationItem<NewsArticle>>[];
+                            final presentationItems = [
+                              for (final article in recommended)
+                                FeedPresentationItem<NewsArticle>.content(
+                                    article,
+                                    stableKey:
+                                        'content_${article.contentKind}:${article.id}')
+                            ];
 
                             // A category chip is on: Home becomes that
                             // category's news only — the hero, rails and extras
@@ -2315,10 +2427,12 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
                               slivers: [
                                 SliverPadding(
                                   padding: EdgeInsets.only(
-                                    top: MediaQuery.of(context).padding.top +
-                                        (_topStripShown
-                                            ? 120
-                                            : 70), // Space for floating app bar & breaking strip
+                                    top: (_floatingHeaderHeight ??
+                                            (MediaQuery.of(context)
+                                                    .padding
+                                                    .top +
+                                                (_topStripShown ? 118 : 68))) +
+                                        2, // Space for floating app bar & breaking strip
                                   ),
                                   sliver: SliverToBoxAdapter(
                                     child: Column(
@@ -2446,6 +2560,8 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
                                     presentationItems
                                         .skip(_latestLeadCount)
                                         .toList(),
+                                    organicOffset: _latestLeadCount,
+                                    organicTotal: presentationItems.length,
                                     cardColor: cardColor,
                                     borderColor: borderColor,
                                     padding: const EdgeInsets.only(
@@ -2468,22 +2584,30 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
                 top: 0,
                 left: 0,
                 right: 0,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    _buildTopAppBar(),
-                    if (_homeTopAd != null)
-                      HomeTopAdStrip(
-                        key: ValueKey('home_top_${_homeTopAd!.id}'),
-                        ad: _homeTopAd!,
-                        onClose: () => setState(() => _homeTopAd = null),
-                      )
-                    else if (_breakingStripAds.isNotEmpty)
-                      RotatingBreakingStrip(
-                        ads: _breakingStripAds,
-                        placementZone: 'feed',
-                      ),
-                  ],
+                child: NotificationListener<SizeChangedLayoutNotification>(
+                  onNotification: (_) {
+                    _measureFloatingHeader();
+                    return false;
+                  },
+                  child: SizeChangedLayoutNotifier(
+                      key: _floatingHeaderKey,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _buildTopAppBar(),
+                          if (_homeTopAd != null)
+                            HomeTopAdStrip(
+                              key: ValueKey('home_top_${_homeTopAd!.id}'),
+                              ad: _homeTopAd!,
+                              onClose: () => setState(() => _homeTopAd = null),
+                            )
+                          else if (_breakingStripAds.isNotEmpty)
+                            RotatingBreakingStrip(
+                              ads: _breakingStripAds,
+                              placementZone: 'feed',
+                            ),
+                        ],
+                      )),
                 ),
               ),
             ],

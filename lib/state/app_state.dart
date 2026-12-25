@@ -1,3 +1,5 @@
+import '../models/news_home.dart';
+import 'package:uuid/uuid.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show File;
@@ -10,6 +12,8 @@ import '../models/redeem_request.dart';
 import '../models/reporter_post.dart';
 import '../models/app_notification.dart';
 import '../services/api_service.dart';
+import '../core/network/dio_client.dart';
+import '../repositories/ugc_draft_repository.dart';
 import '../services/content_engagement_service.dart';
 import '../services/location_service.dart';
 import '../services/notification_service.dart';
@@ -150,9 +154,9 @@ class AppState extends ChangeNotifier {
     return _placePlaceholders.contains(trimmed.toLowerCase()) ? '' : trimmed;
   }
 
-  String stateName = 'Telangana';
-  String district = 'Hyderabad';
-  String city = 'Hyderabad';
+  String stateName = '';
+  String district = '';
+  String city = '';
   String subdistrict = '';
   String village = '';
   String country = 'India';
@@ -162,6 +166,8 @@ class AppState extends ChangeNotifier {
   String? villageId;
   double? latitude;
   double? longitude;
+  int _accountEpoch = 0;
+  int get accountEpoch => _accountEpoch;
   bool isLoggedIn = false;
 
   /// Never persisted via SharedPreferences. See init()/setAuthToken()/
@@ -194,29 +200,57 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  String? fcmToken;
+  String? _fcmToken;
+  String? get fcmToken => _fcmToken;
+  set fcmToken(String? value) {
+    if (_fcmToken == value) return;
+    _fcmToken = value;
+    unawaited(_secureStorage
+        .write(key: 'fcm_token', value: value)
+        .catchError((_) {}));
+  }
+
+  Future<String?> syncedPushToken(String session) async {
+    try {
+      if (await _secureStorage.read(key: 'push_session') == session) {
+        return await _secureStorage.read(key: 'last_synced_fcm_token');
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> rememberPushSession(String? session, String? token) async {
+    try {
+      await _secureStorage.write(key: 'push_session', value: null);
+      await _secureStorage.write(key: 'last_synced_fcm_token', value: token);
+      if (session != null && session == sessionId && !loggingOut) {
+        await _secureStorage.write(key: 'push_session', value: session);
+      }
+    } catch (_) {}
+  }
+
   String deviceId = '';
   String? installationSecret;
   String? sessionId;
 
   Future<void> setInstallationSecret(String? secret) async {
+    if (secret == null || secret.trim().isEmpty) return;
     installationSecret = secret;
+    await _storeSecret(secret);
+    notifyListeners();
+  }
+
+  Future<void> _storeSecret(String value) async {
     try {
-      if (secret != null && secret.isNotEmpty) {
-        await _secureStorage.write(key: _installationSecretKey, value: secret);
-      } else {
-        await _secureStorage.delete(key: _installationSecretKey);
+      await _secureStorage.write(key: _installationSecretKey, value: value);
+      if (await _secureStorage.read(key: _installationSecretKey) != value) {
+        return;
       }
-    } catch (e) {
-      debugPrint(
-          '[AppState] Failed to persist installation secret in secure storage: $e');
-    }
-    // Clean up any legacy plaintext secret from SharedPreferences
-    try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove(_installationSecretKey);
-    } catch (_) {}
-    notifyListeners();
+    } catch (_) {
+      // Preserve the legacy credential until secure persistence is verified.
+    }
   }
 
   Future<void> setDeviceId(String id) async {
@@ -240,14 +274,44 @@ class AppState extends ChangeNotifier {
     return deviceId;
   }
 
-  /// Starts a new installation identity: a new device_id and no credential.
-  /// Only for recovering a lost installation credential, together with a
-  /// new FCM token (the backend will not take the old token under a new id).
-  Future<void> startNewInstallation() async {
-    final now = DateTime.now();
-    await setDeviceId(
-        'dev_${now.millisecondsSinceEpoch}_${now.microsecondsSinceEpoch % 100000}');
-    await setInstallationSecret(null);
+  bool get hasAccess =>
+      !loggingOut && isLoggedIn && (authToken?.trim().isNotEmpty ?? false);
+
+  void Function()? requestLogin;
+  Future<String?> lastRegisteredToken() async {
+    try {
+      return await _secureStorage.read(key: 'last_registered_fcm');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> rememberRegisteredToken(String token) async {
+    try {
+      await _secureStorage.write(key: 'last_registered_fcm', value: token);
+    } catch (_) {}
+  }
+
+  Future<String?> storedCredential({bool session = false}) async {
+    try {
+      return await _secureStorage.read(
+          key: session ? _sessionIdKey : _installationSecretKey);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // An invalid refresh token needs a new login. Never revoke recursively
+  // from the interceptor or reset this installation.
+  Future<void> expireSession() async {
+    try {
+      await _clearLocalSession();
+    } catch (_) {
+      authToken = null;
+      refreshToken = null;
+      notifyListeners();
+    }
+    if (!isLoggedIn) requestLogin?.call();
   }
 
   Future<void> setSessionId(String? id) async {
@@ -307,6 +371,72 @@ class AppState extends ChangeNotifier {
 
   /// True if the user successfully granted location permissions and we fetched real GPS data
   bool hasValidLocation = false;
+  bool guestLocationPending = false;
+  bool locationConfirmed = false;
+  String? locationSource;
+  String? locationConfirmedAt;
+  NewsHome? accountHome;
+  NewsHome _guestHome = const NewsHome();
+  NewsHome get guestHome => isLoggedIn ? _guestHome : activeHome;
+  NewsHome get activeHome => !hasValidLocation
+      ? const NewsHome()
+      : NewsHome({
+          'state': stateName,
+          'district': district,
+          'subdistrict': subdistrict,
+          'village': village,
+          'state_id': stateId,
+          'district_id': districtId,
+          'subdistrict_id': subdistrictId,
+          'village_id': villageId,
+          'city': city,
+          'country': country,
+          'pending': guestLocationPending,
+          'confirmed': locationConfirmed,
+          'source': locationSource,
+          'at': locationConfirmedAt,
+        });
+
+  void useHome(NewsHome home) {
+    stateName = home.value('state');
+    district = home.value('district');
+    subdistrict = home.value('subdistrict');
+    village = home.value('village');
+    city = home.value('city');
+    country = home.fields['country'] as String? ?? 'India';
+    stateId = home.fields['state_id'] as String?;
+    districtId = home.fields['district_id'] as String?;
+    subdistrictId = home.fields['subdistrict_id'] as String?;
+    villageId = home.fields['village_id'] as String?;
+    latitude = null;
+    longitude = null;
+    hasValidLocation = !home.empty;
+    locationConfirmed = home.confirmed;
+    locationSource = home.fields['source'] as String?;
+    locationConfirmedAt = home.fields['at'] as String?;
+    guestLocationPending = home.pending;
+    AdRepository.instance.clearCache();
+    ApiService.instance.clearFeedCache();
+    notifyListeners();
+    unawaited(_persist());
+  }
+
+  bool pendingDeviceTokenSync = false;
+  Future<void> setPushPending(bool pending) async {
+    pendingDeviceTokenSync = pending;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('pendingDeviceTokenSync', pendingDeviceTokenSync);
+    } catch (_) {}
+  }
+
+  bool revocationPending = false;
+
+  Future<void> markGuestLocationSynced() async {
+    guestLocationPending = false;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('guestLocationPending', guestLocationPending);
+  }
 
   /// True if the user has push notifications enabled globally in their profile
   bool pushNotificationsEnabled = true;
@@ -469,6 +599,7 @@ class AppState extends ChangeNotifier {
         : 19.0;
     final storedInbox = _decodeLocalInbox(prefs.getString(_localInboxKey));
     notifications = cleanLocalInbox(storedInbox);
+
     if (notifications.length != storedInbox.length ||
         notifications.any((n) => !storedInbox.contains(n))) {
       unawaited(_saveLocalInbox());
@@ -485,8 +616,7 @@ class AppState extends ChangeNotifier {
       deviceId = prefs.getString('deviceId') ?? '';
     }
     if (deviceId.isEmpty) {
-      deviceId =
-          'dev_${DateTime.now().millisecondsSinceEpoch}_${(DateTime.now().microsecondsSinceEpoch % 100000)}';
+      deviceId = const Uuid().v4();
     }
     // Always ensure deviceId is synced to both storages
     await prefs.setString('deviceId', deviceId);
@@ -494,6 +624,9 @@ class AppState extends ChangeNotifier {
       await _secureStorage.write(key: _deviceIdKey, value: deviceId);
     } catch (_) {}
 
+    try {
+      _fcmToken = await _secureStorage.read(key: 'fcm_token');
+    } catch (_) {}
     // Read installationSecret from secure storage.
     // If a legacy plaintext secret exists in shared_preferences, migrate it to secure storage and purge plaintext.
     try {
@@ -506,14 +639,12 @@ class AppState extends ChangeNotifier {
       final legacySecret = prefs.getString(_installationSecretKey);
       if (legacySecret != null && legacySecret.isNotEmpty) {
         installationSecret = legacySecret;
-        try {
-          await _secureStorage.write(
-              key: _installationSecretKey, value: legacySecret);
-        } catch (_) {}
+        await _storeSecret(legacySecret);
       }
+    } else if (prefs.containsKey(_installationSecretKey)) {
+      // The secure read above succeeded, so it is safe to retire the old copy.
+      await prefs.remove(_installationSecretKey);
     }
-    // Always purge plaintext copy from SharedPreferences to avoid leakage in device backups
-    await prefs.remove(_installationSecretKey);
 
     // Auth tokens come from secure storage
     try {
@@ -535,7 +666,8 @@ class AppState extends ChangeNotifier {
     }
 
     // If we don't actually have a token, don't trust a stale isLoggedIn flag.
-    if (authToken == null) {
+    if (!hasAccess) {
+      notifications.removeWhere((n) => !n.isLocal);
       isLoggedIn = false;
       // Whoever logs in next gets their own reporter status on login.
       isReporter = false;
@@ -560,7 +692,30 @@ class AppState extends ChangeNotifier {
     locationPermissionDeniedAtMs = prefs.getInt('locationPermissionDeniedAtMs');
     locationPermissionDeniedForever =
         prefs.getBool('locationPermissionDeniedForever') ?? false;
+    guestLocationPending = prefs.getBool('guestLocationPending') ?? false;
+    pendingDeviceTokenSync = prefs.getBool('pendingDeviceTokenSync') ?? false;
+    locationConfirmed = prefs.getBool('locationConfirmed') ?? false;
+    locationSource = prefs.getString('locationSource');
+    locationConfirmedAt = prefs.getString('locationConfirmedAt');
+    try {
+      revocationPending =
+          (await _secureStorage.read(key: _revocationsKey))?.isNotEmpty == true;
+    } catch (_) {}
+
     hasValidLocation = prefs.getBool('hasValidLocation') ?? false;
+    if (isLoggedIn) {
+      // A pre-upgrade signed-in home has no trustworthy guest provenance.
+      final snapshot = prefs.getString('guestHomeV2');
+      try {
+        _guestHome = snapshot == null
+            ? NewsHome(
+                {...activeHome.fields, 'confirmed': false, 'pending': false})
+            : NewsHome(Map<String, dynamic>.from(jsonDecode(snapshot) as Map));
+      } catch (_) {
+        _guestHome = const NewsHome();
+      }
+      await prefs.setString('guestHomeV2', jsonEncode(_guestHome.fields));
+    }
     pushNotificationsEnabled =
         prefs.getBool('pushNotificationsEnabled') ?? true;
 
@@ -585,6 +740,8 @@ class AppState extends ChangeNotifier {
     await prefs.setString('language', language);
     if (profileImageUrl != null && profileImageUrl!.isNotEmpty) {
       await prefs.setString('profileImageUrl', profileImageUrl!);
+    } else {
+      await prefs.remove('profileImageUrl');
     }
     await prefs.setBool('content_language_prompted', contentLanguagePrompted);
     if (_contentLanguage == null) {
@@ -618,8 +775,16 @@ class AppState extends ChangeNotifier {
     } else {
       await prefs.remove('villageId');
     }
-    if (latitude != null) await prefs.setDouble('latitude', latitude!);
-    if (longitude != null) await prefs.setDouble('longitude', longitude!);
+    if (latitude != null) {
+      await prefs.setDouble('latitude', latitude!);
+    } else {
+      await prefs.remove('latitude');
+    }
+    if (longitude != null) {
+      await prefs.setDouble('longitude', longitude!);
+    } else {
+      await prefs.remove('longitude');
+    }
     await prefs.setBool('isLoggedIn', isLoggedIn);
     await prefs.setBool('isAdmin', isAdmin);
     await prefs.setBool('isContributor', isContributor);
@@ -678,7 +843,11 @@ class AppState extends ChangeNotifier {
     }
     await prefs.setBool(
         'locationPermissionDeniedForever', locationPermissionDeniedForever);
+    await prefs.setBool('guestLocationPending', guestLocationPending);
     await prefs.setBool('hasValidLocation', hasValidLocation);
+    await prefs.setBool('locationConfirmed', locationConfirmed);
+    await prefs.setString('locationSource', locationSource ?? '');
+    await prefs.setString('locationConfirmedAt', locationConfirmedAt ?? '');
     await prefs.setBool('pushNotificationsEnabled', pushNotificationsEnabled);
     await prefs.setDouble('readingFontSize', readingFontSize);
     await prefs.setBool('readingFontSizeChosen', readingFontSizeChosen);
@@ -688,18 +857,37 @@ class AppState extends ChangeNotifier {
   /// Stores a freshly-issued auth token (and, when available, its paired
   /// refresh token) in secure storage and marks the user logged in. This is
   /// the only path that should ever set authToken after login/register.
-  Future<void> setAuthToken(String token, {String? refresh}) async {
+  Future<void> setAuthToken(String token,
+      {String? refresh, String? session}) async {
+    if (_ending != null) await _ending;
+    if (!isLoggedIn) {
+      _guestHome = activeHome;
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString('guestHomeV2', jsonEncode(_guestHome.fields));
+      } catch (_) {
+        // Do not block a valid login on a failed preferences write.
+      }
+    }
+    accountHome = null;
+    _accountEpoch++;
+    ApiClient.instance.cancelRefresh();
+    ApiService.instance.stopRegistration();
     authToken = token;
+    refreshToken = refresh;
+    sessionId = session;
     isLoggedIn = true;
     try {
+      await _secureStorage.delete(key: _sessionIdKey);
+      await _secureStorage.delete(key: _refreshTokenKey);
       await _secureStorage.write(key: _authTokenKey, value: token);
       if (refresh != null && refresh.isNotEmpty) {
-        refreshToken = refresh;
         await _secureStorage.write(key: _refreshTokenKey, value: refresh);
       }
-    } catch (e) {
-      debugPrint('[AppState] Failed to persist auth tokens: $e');
-    }
+      if (session != null && session.isNotEmpty) {
+        await _secureStorage.write(key: _sessionIdKey, value: session);
+      }
+    } catch (_) {}
     notifyListeners();
     await _persist();
     // Bookmarks made as a guest move into the account that just logged in.
@@ -717,11 +905,13 @@ class AppState extends ChangeNotifier {
   /// Refresh token rotation means the backend issues a new refresh token on
   /// every refresh call, so both values are re-persisted.
   Future<void> updateTokensAfterRefresh(String access, String? refresh) async {
+    final epoch = accountEpoch;
     authToken = access;
+    if (refresh != null && refresh.isNotEmpty) refreshToken = refresh;
     try {
       await _secureStorage.write(key: _authTokenKey, value: access);
+      if (epoch != accountEpoch) return;
       if (refresh != null && refresh.isNotEmpty) {
-        refreshToken = refresh;
         await _secureStorage.write(key: _refreshTokenKey, value: refresh);
       }
     } catch (e) {
@@ -746,8 +936,11 @@ class AppState extends ChangeNotifier {
   /// leaves the existing flags untouched, so it's safe to fire-and-forget
   /// from login/signup/app-startup without risking those flows.
   Future<void> refreshRolesFromServer() async {
+    if (!hasAccess) return;
+    final owner = accountEpoch;
     try {
       final me = await ApiService.instance.getMe();
+      if (!hasAccess || owner != accountEpoch) return;
       isAdmin = _hasAdminSignal(me);
       isContributor = isAdmin || _hasContributorSignal(me);
       if (me['name'] != null && me['name'].toString().isNotEmpty) {
@@ -1030,6 +1223,9 @@ class AppState extends ChangeNotifier {
     String? districtId,
     String? subdistrictId,
     String? villageId,
+    bool? guestSyncPending,
+    String? confirmedSource,
+    String? confirmedAt,
   }) {
     stateName = cleanPlace(state);
     this.district = cleanPlace(district);
@@ -1045,20 +1241,31 @@ class AppState extends ChangeNotifier {
     this.villageId = villageId;
     hasOnboarded = true;
     hasValidLocation = true;
+    guestLocationPending = guestSyncPending ?? false;
+    locationConfirmed = confirmedSource != null;
+    locationSource = confirmedSource;
+    locationConfirmedAt = confirmedSource == null
+        ? null
+        : confirmedAt ?? DateTime.now().toUtc().toIso8601String();
+    if (isLoggedIn && locationConfirmed) accountHome = activeHome;
     locationPermissionDeniedForever = false;
     AdRepository.instance.clearCache();
     ApiService.instance.clearFeedCache();
     notifyListeners();
     _persist();
-    // A guest's place lives in the device registration: location-targeted
-    // notifications would otherwise follow the old one until the next start.
-    if (!isLoggedIn && (fcmToken?.isNotEmpty ?? false)) {
-      unawaited(ApiService.instance.registerGuestDevice());
+    // Direct callers have no prior registration. Profile and GPS callers
+    // explicitly supply the result of their own installation update.
+    if (guestSyncPending == null &&
+        !isLoggedIn &&
+        (fcmToken ?? '').isNotEmpty) {
+      unawaited(ApiService.instance.registerGuestDevice(fcmToken: fcmToken));
     }
   }
 
   void setDeviceLocation(
     DeviceLocation loc, {
+    String? confirmedAt,
+    bool pending = false,
     String? stateId,
     String? districtId,
     String? subdistrictId,
@@ -1067,6 +1274,9 @@ class AppState extends ChangeNotifier {
     setLocation(
       loc.state,
       loc.district,
+      guestSyncPending: pending,
+      confirmedSource: confirmedAt == null ? null : "gps",
+      confirmedAt: confirmedAt,
       city: loc.city,
       subdistrict: loc.subdistrict ?? '',
       village: loc.village ?? '',
@@ -1373,13 +1583,7 @@ class AppState extends ChangeNotifier {
 
   bool isSavedOnDevice(String id) => _deviceSavedStories.containsKey(id);
 
-  // ---- Notification inbox (no login required) ----
-  //
-  // The inbox works for guests: the backend inbox is fetched with the
-  // device's X-Device-ID (and the account token when logged in), and every
-  // push the app receives is also kept on the device, so a reader who never
-  // logs in still has a history of what they were sent.
-
+  // Guests retain local pushes. Server inbox rows are account scoped.
   static const _localInboxKey = 'local_notification_inbox_v1';
   static const _localInboxMax = 60;
 
@@ -1504,11 +1708,23 @@ class AppState extends ChangeNotifier {
     final id = notificationId.trim();
     if (id.isEmpty) return;
     for (final n in notifications) {
-      if (_inboxKey(n) == id) {
+      if (n.notificationId == id || (n.isLocal && n.id == id)) {
         markNotificationRead(n.id);
-        return;
+        if (!n.isLocal) return;
+        break;
       }
     }
+    if (!hasAccess || id.startsWith('push_')) return;
+    final owner = accountEpoch;
+    unawaited(fetchNotifications().then((_) {
+      if (!hasAccess || accountEpoch != owner) return;
+      for (final row in notifications) {
+        if (row.notificationId == id && _isServerNotification(row)) {
+          markNotificationRead(row.id);
+          return;
+        }
+      }
+    }));
   }
 
   /// Loads the backend inbox and merges it with pushes kept on the device,
@@ -1516,9 +1732,21 @@ class AppState extends ChangeNotifier {
   /// the device copy is dropped. A read mark the server has not got yet (the
   /// push was read on the device, or the read call failed) is kept and sent
   /// with the server row id; once the server says read, that is used.
-  Future<void> fetchNotifications() async {
+  final _inboxLoads = <int, Future<void>>{};
+  Future<void> fetchNotifications() {
+    if (!hasAccess) return Future.value();
+    final owner = accountEpoch;
+    return _inboxLoads.putIfAbsent(
+        owner,
+        () => _mergeInbox(owner).whenComplete(() {
+              _inboxLoads.remove(owner);
+            }));
+  }
+
+  Future<void> _mergeInbox(int owner) async {
     try {
       final remote = await ApiService.instance.getNotifications();
+      if (owner != accountEpoch || !hasAccess) return;
       final readLocally = {
         for (final n in notifications)
           if (n.isRead) _inboxKey(n),
@@ -1546,7 +1774,8 @@ class AppState extends ChangeNotifier {
 
   /// Only ids the backend issued can be marked read on the server; locally
   /// generated push ids stay on the device.
-  static bool _isServerNotification(AppNotification n) => !n.isLocal;
+  static bool _isServerNotification(AppNotification n) =>
+      !n.isLocal && n.id.isNotEmpty && n.id != n.notificationId;
 
   void markNotificationRead(String id) {
     final index = notifications.indexWhere((n) => n.id == id);
@@ -1668,17 +1897,19 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// Clears local session state first. If the backend logout call that
-  /// follows 401s (access token already expired — often why logout() is
-  /// being called in the first place), the Dio interceptor sees
-  /// refreshToken already null and just no-ops instead of recursing back
-  /// into logout().
-  Future<String?> _clearLocalSession() async {
-    final tokenToRevoke = refreshToken;
+  Future<void> _clearLocalSession() async {
+    ApiClient.instance.cancelRefresh();
+    ApiService.instance.stopRegistration();
+    _accountEpoch++;
+    await rememberPushSession(null, null);
+    notifications.removeWhere((n) => !n.isLocal);
+    unawaited(_saveLocalInbox());
     isLoggedIn = false;
     isAdmin = false;
     isContributor = false;
     userId = null;
+    profileImageUrl = null;
+    profileImagePath = null;
     userName = 'Guest User';
     userPhone = '';
     profileVerifiedMobile = '';
@@ -1703,34 +1934,109 @@ class AppState extends ChangeNotifier {
     ugcMobileVerified = false;
     ugcVerifiedMobile = '';
     await _writeUgcMobile(null);
+    await UgcDraftRepository.instance.clearDraft();
     ugcUploadLockedUntil = null;
     ugcBlockedAt = null;
     sessionId = null;
-    await _secureStorage.delete(key: _sessionIdKey);
+    try {
+      await _secureStorage.delete(key: _sessionIdKey);
+    } catch (_) {}
     await _clearAuthToken();
+    accountHome = null;
+    await setPushPending(false);
+    useHome(_guestHome);
     notifyListeners();
     await _persist();
-    return tokenToRevoke;
   }
 
-  Future<void> logout() async {
-    final tokenToRevoke = await _clearLocalSession();
-    // Best-effort server-side session revocation. ApiService.logout()
-    // already swallows its own errors, so an unreachable backend never
-    // blocks the local logout above.
-    if (tokenToRevoke != null && tokenToRevoke.isNotEmpty) {
-      await ApiService.instance.logout(tokenToRevoke, logoutAllDevices: false);
-    }
-    // Per Backend Flow 2: Logout -> call logout API, keep device_id + installation_secret, then call guest-device again
-    unawaited(NotificationService.instance.registerAsGuest());
+  static const _revocationsKey = 'pending_logout_v1';
+  Future<void>? _ending;
+  Future<void>? _draining;
+  bool loggingOut = false;
+
+  Future<void> beforeLogin() async {
+    if (_ending != null) await _ending;
+    await retryRevocations();
   }
 
-  Future<void> logoutAllDevices() async {
-    final tokenToRevoke = await _clearLocalSession();
-    if (tokenToRevoke != null && tokenToRevoke.isNotEmpty) {
-      await ApiService.instance.logout(tokenToRevoke, logoutAllDevices: true);
+  Future<void> retryRevocations() {
+    if (isLoggedIn || loggingOut) return Future.value();
+    return _draining ??= _revokePending().whenComplete(() {
+      _draining = null;
+    });
+  }
+
+  Future<void> _revokePending([Map<String, dynamic>? current]) async {
+    final pending = <Map<String, dynamic>>[];
+    try {
+      final raw = await _secureStorage.read(key: _revocationsKey);
+      if (raw != null) {
+        pending.addAll(
+            (jsonDecode(raw) as List).whereType<Map<String, dynamic>>());
+      }
+    } catch (_) {}
+    Future<void> store() async {
+      try {
+        if (pending.isEmpty) {
+          await _secureStorage.delete(key: _revocationsKey);
+        } else {
+          await _secureStorage.write(
+              key: _revocationsKey, value: jsonEncode(pending));
+        }
+      } catch (_) {}
     }
-    unawaited(NotificationService.instance.registerAsGuest());
+
+    if (current != null) {
+      pending.insert(0, current);
+      await store();
+    }
+    for (final pair in current == null ? pending.toList() : [current]) {
+      if (pair['device'] != deviceId) continue;
+      if (await ApiService.instance.revoke(pair, store)) {
+        pending.remove(pair);
+        await store();
+      } else {
+        break;
+      }
+    }
+    revocationPending = pending.any((p) => p['device'] == deviceId);
+  }
+
+  Future<void> logout() => _endSession(false);
+  Future<void> logoutAllDevices() => _endSession(true);
+
+  Future<void> _endSession(bool all) =>
+      _ending ??= _logout(all).whenComplete(() {
+        _ending = null;
+      });
+
+  Future<void> _logout(bool all) async {
+    loggingOut = true;
+    final access = authToken;
+    final refresh = refreshToken;
+    _accountEpoch++;
+    ApiClient.instance.cancelRefresh();
+    ApiService.instance.stopRegistration();
+    try {
+      if (access != null &&
+          access.isNotEmpty &&
+          refresh != null &&
+          refresh.isNotEmpty) {
+        await _revokePending({
+          'access': access,
+          'refresh': refresh,
+          'all': all,
+          'device': deviceId
+        });
+      }
+    } finally {
+      try {
+        await _clearLocalSession();
+      } finally {
+        loggingOut = false;
+        unawaited(NotificationService.instance.registerAsGuest());
+      }
+    }
   }
 
   // ---- Comments Program methods ----

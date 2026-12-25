@@ -1,0 +1,35 @@
+dev:
+  base_url: "http://127.0.0.1:8000/api/v1/"
+  login_endpoint: "auth/login/"
+  profile_endpoint: "auth/me/"
+  upload_endpoint: "auth/me/"
+  timeout_seconds: 30
+  retry_total: 3
+  retry_backoff_factor: 0.5
+  default_headers:
+    Accept: "application/json"
+    Content-Type: "application/json"
+
+staging:
+  base_url: "https://staging.example.com/api/v1/"
+  login_endpoint: "auth/login/"
+  profile_endpoint: "auth/me/"
+  upload_endpoint: "auth/me/"
+  timeout_seconds: 30
+  retry_total: 3
+  retry_backoff_factor: 0.5
+  default_headers:
+    Accept: "application/json"
+    Content-Type: "application/json"
+
+prod:
+  base_url: "https://api.example.com/api/v1/"
+  login_endpoint: "auth/login/"
+  profile_endpoint: "auth/me/"
+  upload_endpoint: "auth/me/"
+  timeout_seconds: 30
+  retry_total: 3
+  retry_backoff_factor: 0.5
+  default_headers:
+    Accept: "application/json"
+    Content-Type: "application/json"

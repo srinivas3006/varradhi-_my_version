@@ -1,10 +1,11 @@
+import '../core/ads/ad_presentation_ownership.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/navigation/app_navigator.dart';
 import '../core/navigation/notification_navigation_gate.dart';
 import '../widgets/bottom_nav_bar.dart';
-import '../widgets/ads/paced_ads_overlay.dart';
+import '../widgets/ads/home_bottom_sticky_ad.dart';
 import 'create_post_screen.dart';
 import 'news_feed_tab.dart';
 import '../features/reels/reels_screen.dart';
@@ -12,6 +13,7 @@ import 'spotlight_screen.dart';
 import '../services/app_update_service.dart';
 import '../services/notification_service.dart';
 import '../state/app_state.dart';
+import '../services/news_connection.dart';
 
 /// The navigation hub. Home, Post and Profile are tabs; Main News and Local
 /// News open the full-screen Spotlight feed as its own route, so backing out
@@ -51,7 +53,11 @@ class _HomeScreenState extends State<HomeScreen> {
 
     if (widget.openSpotlightOnStart && !hadPendingNotification) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _openSpotlight(isLocal: false);
+        if (mounted &&
+            NewsConnection.online.value != false &&
+            (ModalRoute.of(context)?.isCurrent ?? true)) {
+          _openSpotlight(isLocal: false, startup: true);
+        }
       });
     }
 
@@ -117,13 +123,13 @@ class _HomeScreenState extends State<HomeScreen> {
   /// Opens the full-screen Spotlight feed over Home. _navIndex is left
   /// alone, so backing out of Spotlight lands on whichever tab it was
   /// opened from.
-  void _openSpotlight({required bool isLocal}) {
+  void _openSpotlight({required bool isLocal, bool startup = false}) {
     AppNavigator.pushSafe(
       context,
       MaterialPageRoute(
         settings:
             RouteSettings(name: isLocal ? '/spotlight/local' : '/spotlight'),
-        builder: (_) => SpotlightScreen(isLocal: isLocal),
+        builder: (_) => SpotlightScreen(isLocal: isLocal, startup: startup),
       ),
     );
   }
@@ -135,6 +141,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   Widget build(BuildContext context) {
+    AdPresentationOwnership.instance
+        .homeChanged(ModalRoute.of(context), _navIndex == 0);
     // Tabs are lazily mounted only when first activated, eliminating UI
     // thread starvation and duplicate network calls on cold launch. Indices
     // line up with the nav bar's; 1 and 4 open Spotlight and 3 opens Reels as a route, so
@@ -160,22 +168,21 @@ class _HomeScreenState extends State<HomeScreen> {
       canPop: false,
       onPopInvokedWithResult: (didPop, _) => _handleBack(didPop),
       child: Scaffold(
-        extendBody: true,
+        // Reserve the whole navigation stack, including the raised Post button.
+        extendBody: false,
         body: Stack(
           children: [
             IndexedStack(
               index: _navIndex,
               children: tabs,
             ),
-            // Banner and floating 3D ad come and go with active use
-            // (AdPacer) instead of staying over the feed all the time.
+            // Home-only fresh sticky offer, above the navigation controls.
             if (_navIndex == 0)
-              Positioned.fill(
-                child: PacedAdsOverlay(
-                  bottomInset: MediaQuery.of(context).padding.bottom + 65,
-                  // The 3D ad is the app-wide corner ad (main.dart).
-                  showFloating: false,
-                ),
+              const Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: HomeBottomStickyAd(),
               ),
           ],
         ),

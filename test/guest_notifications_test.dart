@@ -9,8 +9,12 @@ void main() {
     // Regression: the resolver read only `content_type`. A payload keyed
     // `type` or `entity_type` resolved to unknown, the gate dropped it, and
     // the reader was left on Home.
-    for (final key in ['content_type', 'type', 'entity_type',
-        'notification_type']) {
+    for (final key in [
+      'content_type',
+      'type',
+      'entity_type',
+      'notification_type'
+    ]) {
       test('an article keyed by "$key" resolves to the article', () {
         final t = NotificationDeepLinkResolver.resolveFromPayload({
           key: 'article',
@@ -104,14 +108,15 @@ void main() {
         File('lib/services/notification_service.dart').readAsStringSync();
 
     test('initEarly registers the token, not just stores it', () {
-      final block = src.substring(src.indexOf('token acquired'));
-      final head = block.substring(0, 1200);
+      final block = src.substring(src.indexOf('Future<void> recoverPush('));
+      final head = block.split('/// Prompts notification').first;
+      expect(src, contains('unawaited(recoverPush())'));
       expect(head, contains('updateFcmToken'),
           reason: 'storing it locally left the backend with no device record');
     });
 
     test('registration is not gated on being signed in', () {
-      final block = src.substring(src.indexOf('token acquired'));
+      final block = src.substring(src.indexOf('Future<void> recoverPush('));
       final head = block.substring(0, 1200);
       expect(head, isNot(contains('if (AppState.instance.isLoggedIn)')),
           reason: 'guests must register too');

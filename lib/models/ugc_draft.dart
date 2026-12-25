@@ -23,6 +23,9 @@ class UgcDraft {
   final String type; // 'IMAGE' or 'VIDEO'
   final List<String> filePaths;
   final String? submissionId;
+  final DateTime? unconfirmedSubmitAt;
+  final String? unconfirmedTitle;
+  final String? unconfirmedForm;
   final UgcUploadStatus uploadStatus;
   final String? locationLat;
   final String? locationLon;
@@ -44,6 +47,9 @@ class UgcDraft {
     required this.type,
     required this.filePaths,
     this.submissionId,
+    this.unconfirmedSubmitAt,
+    this.unconfirmedTitle,
+    this.unconfirmedForm,
     this.uploadStatus = UgcUploadStatus.idle,
     this.locationLat,
     this.locationLon,
@@ -83,6 +89,9 @@ class UgcDraft {
       type: type ?? this.type,
       filePaths: filePaths ?? this.filePaths,
       submissionId: submissionId ?? this.submissionId,
+      unconfirmedSubmitAt: unconfirmedSubmitAt,
+      unconfirmedTitle: unconfirmedTitle,
+      unconfirmedForm: unconfirmedForm,
       uploadStatus: uploadStatus ?? this.uploadStatus,
       locationLat: locationLat ?? this.locationLat,
       locationLon: locationLon ?? this.locationLon,
@@ -104,6 +113,9 @@ class UgcDraft {
       'type': type,
       'filePaths': filePaths,
       'submissionId': submissionId,
+      'unconfirmedSubmitAt': unconfirmedSubmitAt?.toIso8601String(),
+      'unconfirmedTitle': unconfirmedTitle,
+      'unconfirmedForm': unconfirmedForm,
       'uploadStatus': uploadStatus.name,
       'locationLat': locationLat,
       'locationLon': locationLon,
@@ -141,6 +153,10 @@ class UgcDraft {
       type: json['type']?.toString() ?? 'IMAGE',
       filePaths: paths,
       submissionId: json['submissionId']?.toString(),
+      unconfirmedSubmitAt:
+          DateTime.tryParse(json['unconfirmedSubmitAt']?.toString() ?? ''),
+      unconfirmedTitle: json['unconfirmedTitle']?.toString(),
+      unconfirmedForm: json['unconfirmedForm']?.toString(),
       uploadStatus: status,
       locationLat: json['locationLat']?.toString(),
       locationLon: json['locationLon']?.toString(),

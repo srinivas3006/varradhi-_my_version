@@ -1,3 +1,6 @@
+import '../core/ads/ad_opportunity.dart';
+import '../core/ads/ad_host_capabilities.dart';
+import '../widgets/ads/indexed_ad_boundary.dart';
 import 'package:flutter/material.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import '../models/news_article.dart';
@@ -6,11 +9,6 @@ import '../services/api_service.dart';
 import '../theme/article_typography.dart';
 import '../theme/app_theme.dart';
 import '../state/app_state.dart';
-import '../core/ads/ad_insertion.dart';
-import '../core/ads/ad_placement.dart';
-import '../core/ads/zone_ads.dart';
-import '../models/ad_banner.dart';
-import '../widgets/ads/unified_ad_widget.dart';
 import 'news_detail_screen.dart';
 
 /// Screen 08: CategoryScreen
@@ -44,7 +42,6 @@ class _CategoryScreenState extends State<CategoryScreen> {
   String? _error;
 
   /// `category` zone ads, placed between stories.
-  List<AdBanner> _zoneAds = const [];
   late String _queryIdentity;
   String get _currentQueryIdentity => [
         AppState.instance.contentLanguage,
@@ -68,6 +65,7 @@ class _CategoryScreenState extends State<CategoryScreen> {
   @override
   void dispose() {
     AppState.instance.removeListener(_onPreferencesChanged);
+    _adOpportunities.dispose();
     super.dispose();
   }
 
@@ -81,11 +79,9 @@ class _CategoryScreenState extends State<CategoryScreen> {
     _fetchArticles();
   }
 
+  final _adOpportunities = AdOpportunity(AdHostCapabilities.category);
   Future<void> _loadZoneAds(int generation) async {
-    final ads = await ZoneAds.load(AdPlacement.category);
-    if (mounted && generation == _generation) {
-      setState(() => _zoneAds = ads);
-    }
+    _adOpportunities.reset();
   }
 
   Future<void> _fetchArticles() async {
@@ -262,12 +258,7 @@ class _CategoryScreenState extends State<CategoryScreen> {
                         },
                         child: Builder(builder: (context) {
                           // At least 6 stories apart, none in the first 3.
-                          final adAfter = adSlotsAfter<NewsArticle>(
-                            contentItems: _articles,
-                            eligibleAds: _zoneAds,
-                            placementZone: AdPlacement.category,
-                            policy: AdFrequencyPolicy.category,
-                          );
+
                           return ListView.separated(
                             padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
                             itemCount: _articles.length + (_hasMore ? 1 : 0),
@@ -284,7 +275,6 @@ class _CategoryScreenState extends State<CategoryScreen> {
                               }
 
                               final article = _articles[index];
-                              final ad = adAfter[index];
 
                               final card = GestureDetector(
                                 behavior: HitTestBehavior.opaque,
@@ -425,24 +415,16 @@ class _CategoryScreenState extends State<CategoryScreen> {
                                 ),
                               );
 
-                              if (ad == null) return card;
-                              return Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  card,
-                                  Padding(
-                                    padding: const EdgeInsets.only(top: 14.0),
-                                    child: UnifiedAdWidget(
-                                      key: ValueKey(
-                                          'category_ad_${ad.id}_$index'),
-                                      ad: ad,
-                                      placementZone: AdPlacement.category,
-                                      exposureKey:
-                                          'category_${widget.categorySlug}_${ad.id}_$index',
-                                    ),
-                                  ),
-                                ],
-                              );
+                              return IndexedAdBoundary(
+                                  key: ValueKey(
+                                      'category_boundary_${_generation}_${article.id}'),
+                                  controller: _adOpportunities,
+                                  requestEnabled: !_isLoading,
+                                  index: index + 1,
+                                  total: _articles.length,
+                                  language: article.language,
+                                  category: widget.categorySlug,
+                                  child: card);
                             },
                           );
                         }),

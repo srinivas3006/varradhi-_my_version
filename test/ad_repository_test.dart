@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vaaradhi/repositories/ad_repository.dart';
+import 'package:vaaradhi/state/app_state.dart';
 
 class _MockDioAdapter implements HttpClientAdapter {
   final Future<ResponseBody> Function(RequestOptions options) handler;
@@ -33,12 +34,14 @@ class _MockDioAdapter implements HttpClientAdapter {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   group('AdRepository Tests', () {
     late Dio dio;
     late AdRepository repo;
     int requestCount = 0;
 
     setUp(() {
+      AppState.instance.deviceId = 'test-install';
       requestCount = 0;
       dio = Dio(BaseOptions(baseUrl: 'https://api.varradhi.com'));
       dio.httpClientAdapter = _MockDioAdapter((options) async {
@@ -53,6 +56,13 @@ void main() {
               'destination_url': 'https://example.com',
               'ad_type': 'banner',
               'placement_zone': 'feed',
+              'tracking': {
+                'tracking_version': 2,
+                'exposure_id': 'offer-$requestCount',
+                'exposure_expires_at': DateTime.now()
+                    .add(const Duration(minutes: 4))
+                    .toIso8601String(),
+              },
               'target_scope': 'global',
               'display_frequency': 5,
               'ctr': 1.0,
@@ -78,20 +88,21 @@ void main() {
       expect(requestCount, 1);
     });
 
-    test('caches ads and satisfies subsequent requests from cache within TTL',
-        () async {
+    test('does not reuse offers from earlier requests', () async {
       // First call -> hits network
       final first =
           await repo.getAds(placementZone: 'feed', state: 'Telangana');
       expect(first.isSuccess, isTrue);
       expect(requestCount, 1);
 
-      // Second call -> returns from cache, does NOT hit network
+      // A later call must obtain a new exposure.
       final second =
           await repo.getAds(placementZone: 'feed', state: 'Telangana');
       expect(second.isSuccess, isTrue);
       expect(second.data!.length, 1);
-      expect(requestCount, 1);
+      expect(requestCount, 2);
+      expect(
+          first.data!.first.exposureId, isNot(second.data!.first.exposureId));
     });
 
     test('forceRefresh bypasses cache and hits network', () async {

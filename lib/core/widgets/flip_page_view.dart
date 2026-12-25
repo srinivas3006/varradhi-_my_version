@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+import 'arc_flex.dart';
 import 'package:flutter/material.dart';
 
 /// A vertical story reader with a "cover" transition: the next card slides
@@ -20,8 +22,10 @@ class FlipPageView extends StatelessWidget {
     required this.itemBuilder,
     this.onPageChanged,
     this.allowImplicitScrolling = true,
+    this.arcFlex = false,
   });
 
+  final bool arcFlex;
   final PageController controller;
   final int itemCount;
   final IndexedWidgetBuilder itemBuilder;
@@ -47,6 +51,35 @@ class FlipPageView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (!arcFlex) return _pages(null, false);
+
+    // Candidates drive only the visual layers. Nested galleries and poll
+    // scrolls cannot commit a vertical story. The owner deduplicates against
+    // its current index, including restoration and cancelled drags.
+    return NotificationListener<ScrollEndNotification>(
+      onNotification: (event) {
+        final metrics = event.metrics;
+        if (event.depth == 0 &&
+            metrics is PageMetrics &&
+            metrics.axis == Axis.vertical &&
+            metrics.viewportDimension > 0) {
+          final page = metrics.page;
+          if (page != null &&
+              (page - page.round()).abs() < .00001 &&
+              page.round() >= 0 &&
+              page.round() < itemCount) {
+            onPageChanged?.call(page.round());
+          }
+        }
+        return false;
+      },
+      child: ArcHost(
+          controller: controller, program: ArcFlex.program, builder: _pages),
+    );
+  }
+
+  Widget _pages(ui.FragmentProgram? program, bool reduced,
+      [ArcBudget? budget]) {
     return LayoutBuilder(
       builder: (context, constraints) {
         final pageHeight = constraints.maxHeight;
@@ -55,10 +88,13 @@ class FlipPageView extends StatelessWidget {
           controller: controller,
           scrollDirection: Axis.vertical,
           itemCount: itemCount,
-          onPageChanged: onPageChanged,
+          onPageChanged: arcFlex ? null : onPageChanged,
           allowImplicitScrolling: allowImplicitScrolling,
           // Clamping removes the Android overscroll glow, which reads as jank.
-          physics: const ClampingScrollPhysics(),
+          pageSnapping: !arcFlex || reduced,
+          physics: !arcFlex || reduced
+              ? const ClampingScrollPhysics()
+              : const ArcPhysics(parent: ClampingScrollPhysics()),
           itemBuilder: (context, index) {
             final child = itemBuilder(context, index);
 
@@ -75,7 +111,9 @@ class FlipPageView extends StatelessWidget {
                   page = index.toDouble();
                 }
 
-                final delta = (index - page).clamp(-1.0, 1.0);
+                final distance = index - page;
+                final delta =
+                    distance.abs() < 1e-8 ? 0.0 : distance.clamp(-1.0, 1.0);
 
                 // One shape for every phase — settled, covered, sliding in —
                 // only the numbers change. When the wrapper differed between
@@ -84,12 +122,28 @@ class FlipPageView extends StatelessWidget {
                 // At rest the offset, scrim and shadow are all zero, and a
                 // zero translation paints without a layer, so a settled card
                 // is still pixel-exact.
+                final surface = arcFlex
+                    ? ArcSurface(
+                        program: program,
+                        reduced: reduced,
+                        budget: budget!,
+                        delta: delta,
+                        child: child)
+                    : child;
+                if (arcFlex) {
+                  // Both fold renderers share viewport coordinates. Only
+                  // reduced motion keeps the pager's native translation.
+                  return _frame(surface,
+                      offsetY: !reduced && delta.abs() < 1
+                          ? -delta * pageHeight
+                          : 0);
+                }
                 if (delta < 0) {
-                  return _frame(child,
+                  return _frame(surface,
                       offsetY: parallaxAt(-delta, pageHeight),
                       scrim: scrimAt(-delta));
                 }
-                return _frame(child, shadow: shadowAt(delta));
+                return _frame(surface, shadow: shadowAt(delta));
               },
             );
           },

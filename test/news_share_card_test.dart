@@ -1,9 +1,7 @@
-import 'dart:typed_data';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:vaaradhi/models/news_article.dart';
 import 'package:vaaradhi/utils/share_service.dart';
 import 'package:vaaradhi/widgets/sharing/news_share_card.dart';
@@ -40,8 +38,9 @@ void main() {
 
     testWidgets('photo → black strip → category row → headline',
         (tester) async {
-      final photo =
-          Uint8List.fromList(img.encodePng(img.Image(width: 40, height: 30)));
+      final photo = (await tester.runAsync(
+          () => createTestImage(width: 40, height: 30, cache: false)))!;
+      addTearDown(photo.dispose);
       await pump(
           tester,
           NewsShareCard(
@@ -138,11 +137,9 @@ void main() {
             find.descendant(of: strip, matching: f).evaluate().isNotEmpty;
         expect(inStrip(find.byType(Image)), isTrue, reason: 'app icon');
         expect(inStrip(find.text('వారధి')), isTrue);
-        expect(
-            inStrip(find.textContaining('మీ ప్రాంతం', findRichText: true)),
+        expect(inStrip(find.textContaining('మీ ప్రాంతం', findRichText: true)),
             isTrue);
-        expect(
-            inStrip(find.textContaining('మీ వార్తలు', findRichText: true)),
+        expect(inStrip(find.textContaining('మీ వార్తలు', findRichText: true)),
             isTrue);
         expect(inStrip(find.text('ఇప్పుడే డౌన్‌లోడ్ చేయండి')), isTrue);
         expect(inStrip(find.byIcon(Icons.apple)), isTrue, reason: 'App Store');
@@ -156,8 +153,9 @@ void main() {
 
     testWidgets('the whole photo: the area takes the photo\'s shape',
         (tester) async {
-      final photo =
-          Uint8List.fromList(img.encodePng(img.Image(width: 30, height: 40)));
+      final photo = (await tester.runAsync(
+          () => createTestImage(width: 30, height: 40, cache: false)))!;
+      addTearDown(photo.dispose);
       for (final (aspect, expected) in [
         (0.75, 1600 / 0.8), // portrait: 4:5 at most, top kept
         (1.5, 1600 / 1.5), // landscape: exactly its shape

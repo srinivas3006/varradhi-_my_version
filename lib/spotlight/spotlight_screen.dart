@@ -1,4 +1,10 @@
+import '../services/location_confirmation_service.dart';
+import '../core/navigation/poll_route_observer.dart';
 import '../services/content_analytics.dart';
+import '../services/app_rating_service.dart';
+import '../screens/rating_invitation.dart';
+import '../core/ads/ad_presentation_ownership.dart';
+import '../core/ads/ad_pacer.dart';
 import 'dart:async';
 import 'dart:ui';
 import 'package:flutter/material.dart';
@@ -9,8 +15,10 @@ import '../models/spotlight_item.dart';
 import '../models/news_article.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import '../widgets/ads/ad_video_preloader.dart';
-import '../widgets/ads/sponsored_spotlight_ad_card.dart';
+import '../widgets/ads/four_face_ad_surface.dart';
+import '../widgets/ads/spotlight_ad_page.dart';
 import '../services/ad_delivery_service.dart';
+import '../core/widgets/arc_flex.dart';
 import '../core/widgets/flip_page_view.dart';
 import '../widgets/spotlight/spotlight_news_card.dart';
 import '../widgets/spotlight/spotlight_shimmer_card.dart';
@@ -18,6 +26,7 @@ import '../widgets/spotlight/news_language_sheet.dart';
 import '../services/location_permission_coordinator.dart';
 import '../widgets/poster_card.dart';
 import '../widgets/info_card.dart';
+import '../widgets/feed/daily_greeting_widget.dart';
 import '../widgets/smart_fit_image.dart';
 import '../widgets/poll_card.dart';
 import '../core/widgets/fit_or_scroll.dart';
@@ -44,6 +53,7 @@ class SpotlightScreenView extends StatefulWidget {
   final int? initialStoryIndex;
   final String? initialCategory;
   final bool isLocal;
+  final bool startup;
 
   /// A story opened from a notification: shown as the first card at once,
   /// and kept there when the feed arrives.
@@ -64,6 +74,7 @@ class SpotlightScreenView extends StatefulWidget {
     this.initialStoryIndex,
     this.initialCategory,
     this.isLocal = false,
+    this.startup = false,
     this.pinnedArticle,
     this.embedded = false,
     this.onOpenProfile,
@@ -75,7 +86,35 @@ class SpotlightScreenView extends StatefulWidget {
 }
 
 class _SpotlightScreenViewState extends State<SpotlightScreenView>
-    with WidgetsBindingObserver {
+    with WidgetsBindingObserver, RouteAware {
+  ModalRoute<dynamic>? _pollRoute;
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    if (_pollRoute != route) {
+      pollRouteObserver.unsubscribe(this);
+      _pollRoute = route;
+      if (route != null) pollRouteObserver.subscribe(this, route);
+    }
+  }
+
+  @override
+  void didPopNext() {
+    if (_promptOwner != AppState.instance.accountEpoch) {
+      _promptOwner = AppState.instance.accountEpoch;
+      _hasPromptedLocationThisSession = false;
+    }
+    _checkStartupFeed();
+    unawaited(_controller.refreshPolls());
+    _watchStory();
+  }
+
+  @override
+  void didPushNext() {
+    _stopRatingTimers();
+  }
+
   /// This Spotlight session's impressions: each story once (analytics).
   final ImpressionLog _impressions = ImpressionLog();
 
@@ -91,6 +130,12 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
   /// cards whose isCurrent actually flips need to rebuild, not the feed.
   final ValueNotifier<int> _currentPage = ValueNotifier<int>(0);
   Timer? _dwellTimer;
+  Timer? _ratingTimer;
+  VoidCallback? _afterSwipe;
+  String? _watchedId;
+  bool _ratingVisible = false;
+  bool _readCurrent = false;
+  int _promptOwner = AppState.instance.accountEpoch;
   Timer? _locationPromptTimer;
   bool _hasPromptedLocationThisSession = false;
   bool _isLanguageSheetShowing = false;
@@ -112,19 +157,79 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
       _isLanguageSheetShowing = true;
       await NewsLanguageSheet.showIfNeeded(context);
       _isLanguageSheetShowing = false;
+      _checkStartupFeed();
     });
     // No location prompt on entry — Home/Spotlight load with whatever
     // location is already known. The soft prompt only appears once the
     // reader has actually engaged (see _handlePageChanged).
     // A deep link can ask for a specific story. The feed is empty at this
     // point, so jump once as soon as it arrives.
+    _controller.addListener(_checkStartupFeed);
     _controller.addListener(_jumpToInitialStoryOnce);
     // New feed pages: get the photos around the reader ready.
     _controller.addListener(_precacheAroundCurrent);
     UgcFeedFreshness.published.addListener(_refreshIfAtTop);
   }
 
-  void _precacheAroundCurrent() => _precacheUpcoming(_currentPage.value);
+  bool _startupResolved = false;
+  void _checkStartupFeed() {
+    if (!mounted || !widget.startup || _startupResolved) return;
+    final state = _controller.state;
+    if (state.feed.isNotEmpty || state.isLocalNews || state.isTopStories) {
+      _startupResolved = true;
+      return;
+    }
+    if (state.isLoading || state.isFetching || _isLanguageSheetShowing) return;
+    if (state.errorMessage == null) {
+      _startupResolved = true;
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          _startupResolved ||
+          _isLanguageSheetShowing ||
+          ModalRoute.of(context)?.isCurrent != true) {
+        return;
+      }
+      final latest = _controller.state;
+      if (latest.isFetching ||
+          latest.errorMessage == null ||
+          latest.feed.isNotEmpty) {
+        return;
+      }
+      _startupResolved = true;
+      _closeSpotlight();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  int _feedGeneration = -1;
+  bool _wasTopStories = false;
+  void _precacheAroundCurrent() {
+    final state = _controller.state;
+    if (_feedGeneration != state.generation &&
+        (state.isTopStories || _wasTopStories)) {
+      _lastPageIndex = 0;
+      _currentPage.value = 0;
+      SpotlightMediaCoordinator.instance.stopAll();
+      AppTtsService.instance.stop();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _pageController.hasClients) {
+          _pageController.jumpToPage(0);
+        }
+      });
+    }
+    if (_feedGeneration != state.generation) _faces.clear();
+    _feedGeneration = state.generation;
+    _wasTopStories = state.isTopStories;
+    _precacheUpcoming(_currentPage.value);
+    _watchStory();
+  }
+
+  void _setTopStories(bool enabled) {
+    _controller.resetOverlayTimer();
+    unawaited(_controller.setTopStories(enabled));
+  }
 
   bool _jumpedToInitialStory = false;
 
@@ -150,8 +255,16 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      if (_pollRoute?.isCurrent ?? true) unawaited(_controller.refreshPolls());
+      _controller.recheckCurrentAd(_currentPage.value);
+      _precacheAroundCurrent();
+    }
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.inactive) {
+      _stopRatingTimers();
+      _controller.removeListener(_checkStartupFeed);
+      _faces.clear();
       SpotlightMediaCoordinator.instance.stopAll();
     }
     if (state == AppLifecycleState.resumed &&
@@ -167,20 +280,26 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
   /// card: a reader further down must not have the story moved under them.
   void _refreshIfAtTop() {
     if (_currentPage.value != 0) return;
+    if (_controller.state.isTopStories) {
+      _controller.refreshTopStoriesIfStale();
+      return;
+    }
     _feedLoadedAt = DateTime.now();
     unawaited(_controller.loadFeed(refresh: true));
   }
 
   @override
   void dispose() {
+    pollRouteObserver.unsubscribe(this);
     WidgetsBinding.instance.removeObserver(this);
     UgcFeedFreshness.published.removeListener(_refreshIfAtTop);
     SpotlightMediaCoordinator.instance.stopAll();
     AdVideoPreloader.instance.clear();
     AppTtsService.instance.stop();
-    _dwellTimer?.cancel();
+    _stopRatingTimers();
     _locationPromptTimer?.cancel();
     _controller.removeListener(_jumpToInitialStoryOnce);
+    _faces.clear();
     _controller.removeListener(_precacheAroundCurrent);
     _currentPage.dispose();
     _pageController.dispose();
@@ -204,9 +323,19 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
   /// interrupts something the reader is mid-way through.
   Future<void> _maybeShowGentleLocationPrompt() async {
     if (_hasPromptedLocationThisSession) return;
-    if (AppState.instance.hasValidLocation) return;
+    if (!_readingVisible || AdPresentationOwnership.instance.blocksAnchored) {
+      return;
+    }
     if (SpotlightMediaCoordinator.instance.hasActiveMedia) return;
     if (_isLanguageSheetShowing) return;
+    final app = AppState.instance;
+    if (app.hasValidLocation || app.isLoggedIn) {
+      _hasPromptedLocationThisSession = true;
+      if (await LocationConfirmationService.offer(context) && mounted) {
+        _controller.updateLocation();
+      }
+      return;
+    }
     if (!await LocationPermissionCoordinator.shouldShowAutomaticPrompt()) {
       return;
     }
@@ -233,7 +362,105 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
     }
   }
 
+  void _stopRatingTimers() {
+    _afterSwipe = null;
+    _ratingTimer?.cancel();
+    _dwellTimer?.cancel();
+    _watchedId = null;
+    _readCurrent = false;
+  }
+
+  bool get _readingVisible =>
+      mounted &&
+      _pollRoute?.isCurrent == true &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+      (!widget.embedded || AdPresentationOwnership.instance.homeReading) &&
+      !_isLanguageSheetShowing &&
+      _pageController.hasClients &&
+      !_pageController.position.isScrollingNotifier.value;
+
+  void _watchStory({bool offer = false}) {
+    final index = _currentPage.value;
+    final state = _controller.state;
+    final story = index >= 0 && index < state.feed.length
+        ? state.feed[index].article
+        : null;
+    if (story == null ||
+        story.isVideo ||
+        _ratingVisible ||
+        state.isTopStories) {
+      _stopRatingTimers();
+      return;
+    }
+    if (_watchedId == story.id) return;
+    _stopRatingTimers();
+    _watchedId = story.id;
+    final ratings = AppRatingService.instance;
+    _dwellTimer = Timer(CardViewTracker.openAfter, () {
+      if (!_readingVisible || AdPresentationOwnership.instance.blocksAnchored) {
+        _watchedId = null;
+        return;
+      }
+      _readCurrent = true;
+      unawaited(ratings.read(story.id));
+    });
+    if (!offer || ratings.due == null) return;
+    // PageChanged fires halfway through a swipe. Wait for the actual
+    // scroll end so a slow drag cannot trigger or lose the prompt.
+    _afterSwipe = () {
+      _ratingTimer = Timer(const Duration(milliseconds: 120), () async {
+        bool visible() =>
+            _readingVisible &&
+            _currentPage.value == index &&
+            _controller.state.generation == state.generation &&
+            index < _controller.state.feed.length &&
+            _controller.state.feed[index].article?.id == story.id &&
+            !SpotlightMediaCoordinator.instance.hasActiveMedia &&
+            !AppTtsService.instance.isPlaying &&
+            !AppTtsService.instance.isLoading &&
+            !AdPacer.instance.floatingVisible &&
+            _locationPromptTimer?.isActive != true;
+        if (!visible() || ratings.due == null) return;
+        final ads = AdPresentationOwnership.instance;
+        final lease = ads.reserveModal();
+        if (lease == null) return;
+        _stopRatingTimers();
+        setState(() => _ratingVisible = true);
+        try {
+          await ratings.offer(
+              visible: visible,
+              invite: () async {
+                await Navigator.of(context).push<void>(MaterialPageRoute(
+                  settings: const RouteSettings(name: '/rating'),
+                  fullscreenDialog: true,
+                  builder: (_) => RatingInvitation(
+                      telugu: AppState.instance.language == 'Telugu'),
+                ));
+              });
+        } finally {
+          ads.releaseModal(lease);
+          if (mounted) {
+            setState(() => _ratingVisible = false);
+            _watchStory();
+          }
+        }
+      });
+    };
+  }
+
+  bool _onStorySettled(ScrollEndNotification event) {
+    if (event.depth == 0 && event.metrics is PageMetrics) {
+      final action = _afterSwipe;
+      _afterSwipe = null;
+      action?.call();
+    }
+    return false;
+  }
+
   void _handlePageChanged(int index) {
+    if (ArcFlex.enabled && index == _currentPage.value) return;
+    final offer = _readCurrent && index == _lastPageIndex + 1;
+    _stopRatingTimers();
     final bool isSwipingBack = index < _lastPageIndex;
     _lastPageIndex = index;
     _currentPage.value = index;
@@ -266,18 +493,16 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
     AdDeliveryService.instance.onPageSelected(index);
 
     // Debounced early prefetch to avoid network burst spikes on rapid swipes
+    _watchStory(offer: offer);
     _controller.prefetchNextPageIfNeeded(index);
     _precacheUpcoming(index);
 
-    _dwellTimer?.cancel();
-
-    // Dwell logic: only consider meaningful read if user forward-swipes and stays >= 2 seconds
-    if (!isSwipingBack && index < _controller.state.feed.length) {
+    if (!isSwipingBack &&
+        index < _controller.state.feed.length &&
+        _afterSwipe == null) {
       // After the reader has actively read past the first few stories,
       // gently offer to personalize with their location.
-      if (index >= 2 &&
-          !AppState.instance.hasValidLocation &&
-          !_hasPromptedLocationThisSession) {
+      if (index >= 2 && !_hasPromptedLocationThisSession) {
         _locationPromptTimer?.cancel();
         _locationPromptTimer = Timer(const Duration(milliseconds: 1800), () {
           _maybeShowGentleLocationPrompt();
@@ -285,6 +510,8 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
       }
     }
   }
+
+  final _faces = FourFacePreloader();
 
   /// Photos already requested ahead of time (each is fetched once).
   final Set<String> _precachedUrls = {};
@@ -307,11 +534,20 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
               CachedNetworkImageProvider(ad.imageUrl), context,
               onError: (_, __) {}));
         }
+        if (i == index + 1 &&
+            ad.isFourFace &&
+            WidgetsBinding.instance.lifecycleState ==
+                AppLifecycleState.resumed) {
+          unawaited(_faces.preload(
+              ad,
+              createLocalImageConfiguration(context),
+              MediaQuery.sizeOf(context) *
+                  MediaQuery.devicePixelRatioOf(context)));
+        }
         // Not the current page: its card opens its own player.
         if (i > index && i <= index + 2) {
           AdVideoPreloader.instance.preload(ad.videoUrl);
         }
-        continue;
       }
       final article = feed[i].article;
       if (article == null) continue;
@@ -336,12 +572,7 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
       if (url.isEmpty || !_precachedUrls.add(url)) continue;
       unawaited(SmartFitImage.precache(context, url));
     }
-    // The share cards of the next two stories (any kind: photo, video,
-    // citizen post), so Share opens at once with the card there too.
-    for (var i = index + 1; i <= index + 2 && i < feed.length; i++) {
-      final article = feed[i].article;
-      if (article != null) unawaited(ShareService.prepareShare(article));
-    }
+    // SpotlightNewsCard warms the next JPEG only after the current one.
   }
 
   void _closeSpotlight() {
@@ -363,43 +594,17 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
     }
   }
 
-  /// Share always sends the branded card. It is made ahead, so the sheet
-  /// usually opens at once; a short "preparing" note appears only when it
-  /// takes longer than [ShareService.slowAfter].
   Future<void> _shareArticle(NewsArticle article) async {
     HapticFeedback.selectionClick();
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? note;
-    void hide() => note?.close();
-    try {
-      await ShareService.shareNow(
-        article,
-        onSlow: () {
-          note = messenger?.showSnackBar(
-            const SnackBar(
-              key: Key('share_preparing'),
-              behavior: SnackBarBehavior.floating,
-              duration: Duration(seconds: 20),
-              content: Row(
-                children: [
-                  SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(
-                        strokeWidth: 2, color: Colors.white),
-                  ),
-                  SizedBox(width: 14),
-                  Expanded(child: Text('షేర్ కోసం సిద్ధం చేస్తోంది…')),
-                ],
-              ),
-            ),
-          );
-        },
-        onReady: hide,
-      );
-    } finally {
-      hide();
-    }
+    await ShareService.shareNow(article);
+  }
+
+  void _prepareNextShare(int index) {
+    if (!_readingVisible || _currentPage.value != index) return;
+    final feed = _controller.state.feed;
+    if (index + 1 >= feed.length) return;
+    final next = feed[index + 1].article;
+    if (next != null) unawaited(ShareService.prepareNextShare(next));
   }
 
   void _openArticle(NewsArticle article) {
@@ -485,8 +690,8 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
   Widget _buildItem(BuildContext context, int index) {
     return ValueListenableBuilder<int>(
       valueListenable: _currentPage,
-      builder: (context, currentPage, _) =>
-          _buildItemFor(context, index, index == currentPage),
+      builder: (context, currentPage, _) => _buildItemFor(
+          context, index, index == currentPage && !_ratingVisible),
     );
   }
 
@@ -508,6 +713,10 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
         if (item.article == null) return const SizedBox();
         child = SpotlightNewsCard(
           article: item.article!,
+          hydrateUgc: state.isTopStories,
+          discoveryLabel: state.isTopStories
+              ? _controller.topStoryLabel(item.article!)
+              : null,
           pageIndex: index,
           pageCount: state.feed.length,
           isCurrent: isCurrent,
@@ -516,6 +725,7 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
           matchCutProgress: matchCutProgress,
           onTap: _controller.toggleOverlay,
           onShare: () => _shareArticle(item.article!),
+          onSharePrepared: () => _prepareNextShare(index),
           onClose: _closeSpotlight,
         );
         break;
@@ -532,23 +742,20 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
             matchCutProgress: matchCutProgress,
             onTap: _controller.toggleOverlay,
             onShare: () => _shareArticle(item.article!),
+            onSharePrepared: () => _prepareNextShare(index),
             onClose: _closeSpotlight);
         break;
 
       case SpotlightType.ad:
         if (item.adBanner == null) return const SizedBox();
-        child = SponsoredSpotlightAdCard(
+        child = SpotlightAdPage(
             key: ValueKey(item.id),
             ad: item.adBanner!,
             active: isCurrent,
             exposureKey: 'spotlight_${_controller.state.generation}_${item.id}',
-            onClose: () => _controller.removeAdAt(index),
-            // No duration from the backend: images close after 5 s; a video
-            // is not cut off mid-play (plain Skip, no timer).
-            durationSeconds: item.adBanner!.displayDurationSeconds > 0
-                ? item.adBanner!.displayDurationSeconds
-                : (item.adBanner!.videoUrl.trim().isNotEmpty ? 0 : 5),
-            placementZone: 'feed');
+            onClose: () =>
+                _controller.removeAdExposure(item.adBanner!.exposureId));
+        child = FourFaceScope(preloader: _faces, child: child);
         // Full page: the ad is immersive (chrome hidden), so it gets the whole
         // screen. Wrapping it with the trending strip squeezed the creative
         // into what was left above the strip and a 76pt spacer.
@@ -565,6 +772,17 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
           pageCount: item.posterPageCount,
           title: item.title ?? '',
           onClose: _advancePage,
+        );
+        break;
+
+      case SpotlightType.quote:
+        child = DailyGreetingWidget(
+          key: ValueKey(item.id),
+          imageUrl: '',
+          title: item.title ?? '',
+          quote: item.quoteText!,
+          spotlight: true,
+          insets: _utilityCardInsets(context),
         );
         break;
 
@@ -594,6 +812,9 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
               child: PollCard(
                 key: ValueKey('poll_${item.id}'),
                 poll: item.poll!,
+                active: !ArcFlex.enabled || isCurrent,
+                onChanged: _controller.updatePoll,
+                onUnavailable: () => _controller.removeUnavailablePoll(item.id),
               ),
             ),
           ),
@@ -603,6 +824,20 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
       case SpotlightType.shimmer:
         child = const SpotlightShimmerCard();
         break;
+    }
+
+    // Keep the same news card mounted through rail arrival, expiry and close.
+    if (item.article != null) {
+      final rail = item.adBanner;
+      child = SpotlightStoryHost(
+        active: isCurrent,
+        ad: rail,
+        exposureKey: 'spotlight_${state.generation}_ad_${rail?.exposureId}',
+        onClose: () {
+          if (rail != null) _controller.removeAdExposure(rail.exposureId);
+        },
+        content: child,
+      );
     }
 
     return RepaintBoundary(
@@ -707,9 +942,11 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
               Text(
                 _controller.state.errorMessage != null
                     ? tr('retry')
-                    : isLocal
-                        ? tr('no_local_stories')
-                        : tr('no_stories_available'),
+                    : _controller.state.isTopStories
+                        ? 'No Top Stories available'
+                        : isLocal
+                            ? tr('no_local_stories')
+                            : tr('no_stories_available'),
                 style: TextStyle(
                   fontSize: 20,
                   fontWeight: FontWeight.bold,
@@ -732,6 +969,13 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
                 ),
               ),
               const SizedBox(height: 28),
+              if (_controller.state.isTopStories)
+                TextButton.icon(
+                  key: const Key('top_stories_empty_back'),
+                  onPressed: () => _setTopStories(false),
+                  icon: const Icon(Icons.arrow_back),
+                  label: const Text('Back to Spotlight'),
+                ),
               if (isLocal) ...[
                 SizedBox(
                   width: double.infinity,
@@ -815,145 +1059,106 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
             top: MediaQuery.of(context).padding.top + 4,
             bottom: 4,
             left: 8,
-            right: 10,
+            right: 8,
           ),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               // 1. Profile Icon on Left -> Opens Profile screen
-              IconButton(
-                key: const Key('spotlight_profile_btn'),
-                padding: EdgeInsets.zero,
-                constraints:
-                    const BoxConstraints.tightFor(width: 48, height: 48),
-                onPressed: () {
-                  HapticFeedback.lightImpact();
-                  _controller.resetOverlayTimer();
-                  if (widget.embedded && widget.onOpenProfile != null) {
-                    widget.onOpenProfile!();
-                    return;
-                  }
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (context) => Scaffold(
-                        appBar: AppBar(
-                          backgroundColor:
-                              Theme.of(context).scaffoldBackgroundColor,
-                          elevation: 0,
-                          leading: const BackButton(),
+              // Keep the switch centered when possible. On narrow screens
+              // reclaim the empty space after Profile before shrinking text.
+              SizedBox(
+                width: (MediaQuery.sizeOf(context).width - 16 - 96 - 160)
+                    .clamp(48.0, 96.0),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: IconButton(
+                    key: const Key('spotlight_profile_btn'),
+                    padding: EdgeInsets.zero,
+                    constraints:
+                        const BoxConstraints.tightFor(width: 48, height: 48),
+                    onPressed: () {
+                      HapticFeedback.lightImpact();
+                      _controller.resetOverlayTimer();
+                      if (widget.embedded && widget.onOpenProfile != null) {
+                        widget.onOpenProfile!();
+                        return;
+                      }
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (context) => Scaffold(
+                            appBar: AppBar(
+                              backgroundColor:
+                                  Theme.of(context).scaffoldBackgroundColor,
+                              elevation: 0,
+                              leading: const BackButton(),
+                            ),
+                            body: const ProfileTab(),
+                          ),
                         ),
-                        body: const ProfileTab(),
-                      ),
-                    ),
-                  );
-                },
-                icon: const Icon(Icons.person_outline_rounded,
-                    color: Colors.white, size: 24),
-                tooltip: 'ప్రొఫైల్',
+                      );
+                    },
+                    icon: const Icon(Icons.person_outline_rounded,
+                        color: Colors.white, size: 24),
+                    tooltip: 'ప్రొఫైల్',
+                  ),
+                ),
               ),
 
               // 2. Animated Sliding Toggle Pill: [ ప్రధాన వార్తలు | స్థానికం ]
-              Container(
-                key: const Key('spotlight_mode_toggle'),
-                width: 192,
-                height: 36,
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.16),
-                  borderRadius: BorderRadius.circular(18),
-                  border:
-                      Border.all(color: Colors.white.withValues(alpha: 0.18)),
+              Expanded(
+                child: Center(
+                  child: state.isTopStories
+                      ? TextButton.icon(
+                          key: const Key('top_stories_back_to_spotlight'),
+                          onPressed: () => _setTopStories(false),
+                          icon: const Icon(Icons.arrow_back,
+                              color: Colors.white, size: 18),
+                          label: const Text('Top Stories',
+                              style: TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.bold)),
+                        )
+                      : SpotlightModeToggle(
+                          mainLabel: tr('tab_main'),
+                          localLabel: tr('tab_local'),
+                          local: state.isLocalNews,
+                          onChanged: (local) {
+                            _controller.resetOverlayTimer();
+                            _controller.toggleMode(local);
+                            if (local && !AppState.instance.hasValidLocation) {
+                              // Tapping Local is explicit intent — ask
+                              // right away, ignoring the automatic-prompt
+                              // cooldown, and skip the later dwell prompt.
+                              _hasPromptedLocationThisSession = true;
+                              _locationPromptTimer?.cancel();
+                              LocationPermissionCoordinator
+                                  .requestCurrentLocation(
+                                context,
+                                reason: LocationPromptReason.localNews,
+                              ).then((changed) {
+                                if (changed && mounted) {
+                                  _controller.updateLocation();
+                                }
+                              });
+                            }
+                          },
+                        ),
                 ),
-                child: Stack(
-                  children: [
-                    AnimatedAlign(
-                      duration: const Duration(milliseconds: 250),
-                      curve: Curves.easeOutCubic,
-                      alignment: !state.isLocalNews
-                          ? Alignment.centerLeft
-                          : Alignment.centerRight,
-                      child: FractionallySizedBox(
-                        widthFactor: 0.5,
-                        child: Container(
-                          margin: const EdgeInsets.all(3),
-                          decoration: BoxDecoration(
-                            color: Colors.white,
-                            borderRadius: BorderRadius.circular(15),
-                            boxShadow: [
-                              BoxShadow(
-                                color: Colors.black.withValues(alpha: 0.25),
-                                blurRadius: 4,
-                                offset: const Offset(0, 2),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            onTap: () {
-                              _controller.resetOverlayTimer();
-                              _controller.toggleMode(false);
-                            },
-                            child: Center(
-                              child: Text(
-                                tr('tab_main'), // 'ప్రధాన వార్తలు' in Telugu
-                                style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 13,
-                                  color: !state.isLocalNews
-                                      ? Colors.black
-                                      : Colors.white70,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        Expanded(
-                          child: GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            onTap: () {
-                              _controller.resetOverlayTimer();
-                              _controller.toggleMode(true);
-                              if (!AppState.instance.hasValidLocation) {
-                                // Tapping Local is explicit intent — ask
-                                // right away, ignoring the automatic-prompt
-                                // cooldown, and skip the later dwell prompt.
-                                _hasPromptedLocationThisSession = true;
-                                _locationPromptTimer?.cancel();
-                                LocationPermissionCoordinator
-                                    .requestCurrentLocation(
-                                  context,
-                                  reason: LocationPromptReason.localNews,
-                                ).then((changed) {
-                                  if (changed && mounted) {
-                                    _controller.updateLocation();
-                                  }
-                                });
-                              }
-                            },
-                            child: Center(
-                              child: Text(
-                                tr('tab_local'), // 'స్థానికం' in Telugu
-                                style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 13,
-                                  color: state.isLocalNews
-                                      ? Colors.black
-                                      : Colors.white70,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
+              ),
+              IconButton(
+                key: const Key('spotlight_top_stories_btn'),
+                constraints:
+                    const BoxConstraints.tightFor(width: 48, height: 48),
+                tooltip:
+                    state.isTopStories ? 'Back to Spotlight' : 'Top Stories',
+                isSelected: state.isTopStories,
+                onPressed: () => _setTopStories(!state.isTopStories),
+                icon:
+                    const Icon(Icons.star_outline_rounded, color: Colors.white),
+                selectedIcon:
+                    const Icon(Icons.star_rounded, color: Colors.amber),
               ),
 
               // 3. Create Post Action Button (+) in Red Circle — a 36pt disc
@@ -1170,11 +1375,13 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
                     child: state.isLoading && state.feed.isEmpty
                         ? const SpotlightShimmerCard()
                         : state.feed.isEmpty
-                            ? state.isLocalNews &&
+                            ? !state.isTopStories &&
+                                    state.isLocalNews &&
                                     !AppState.instance.hasValidLocation &&
                                     state.errorMessage == null
                                 ? _buildLocationFallback()
-                                : _buildEmptyFeedState(state.isLocalNews)
+                                : _buildEmptyFeedState(
+                                    !state.isTopStories && state.isLocalNews)
                             : ScrollConfiguration(
                                 // Android 12+ stretch overscroll swallows the
                                 // overscroll notification RefreshIndicator
@@ -1187,19 +1394,48 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
                                   // refreshFeed() is the same call the
                                   // bottom-bar button already makes.
                                   onRefresh: _controller.refreshFeed,
-                                  child: FlipPageView(
-                                    key: ValueKey(
-                                        'feed_${state.isLocalNews}_${state.locationName}_${state.generation}'),
-                                    controller: _pageController,
-                                    itemCount: state.feed.length,
-                                    onPageChanged: _handlePageChanged,
-                                    itemBuilder: _buildItem,
-                                  ),
+                                  child: NotificationListener<
+                                          ScrollEndNotification>(
+                                      onNotification: _onStorySettled,
+                                      child: FlipPageView(
+                                        arcFlex: ArcFlex.enabled,
+                                        key: ValueKey(
+                                            'feed_${state.isLocalNews}_${state.locationName}_${state.generation}'),
+                                        controller: _pageController,
+                                        itemCount: state.feed.length,
+                                        onPageChanged: _handlePageChanged,
+                                        itemBuilder: _buildItem,
+                                      )),
                                 ),
                               ),
                   ),
                 ),
               ),
+
+              if (state.isTopStories &&
+                  state.feed.isNotEmpty &&
+                  state.errorMessage != null)
+                Positioned(
+                  top: statusBarHeight + _topBarHeight + 4,
+                  left: 12,
+                  right: 12,
+                  child: Material(
+                    color: Theme.of(context).colorScheme.surface,
+                    borderRadius: BorderRadius.circular(12),
+                    child: ListTile(
+                      dense: true,
+                      title: Text(state.errorMessage!),
+                      subtitle: const Text('Showing saved Top Stories'),
+                      trailing: TextButton(
+                        onPressed: _controller.canRefreshTopStories &&
+                                !state.isFetching
+                            ? _controller.refreshFeed
+                            : null,
+                        child: const Text('Retry'),
+                      ),
+                    ),
+                  ),
+                ),
 
               // Small floating 3D ad that comes and goes with active use
               // (AdPacer). Above the story's action row, under the chrome.
@@ -1244,7 +1480,9 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
                     AnimatedPositioned(
                       duration: const Duration(milliseconds: 280),
                       curve: Curves.easeOutCubic,
-                      top: (showOverlays && state.isLocalNews)
+                      top: (showOverlays &&
+                              !state.isTopStories &&
+                              state.isLocalNews)
                           ? MediaQuery.of(context).padding.top +
                               _topBarHeight +
                               4
@@ -1255,10 +1493,15 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
                         child: AnimatedOpacity(
                           duration: const Duration(milliseconds: 220),
                           curve: Curves.easeOutCubic,
-                          opacity:
-                              (showOverlays && state.isLocalNews) ? 1.0 : 0.0,
+                          opacity: (showOverlays &&
+                                  !state.isTopStories &&
+                                  state.isLocalNews)
+                              ? 1.0
+                              : 0.0,
                           child: IgnorePointer(
-                            ignoring: !(showOverlays && state.isLocalNews),
+                            ignoring: !(showOverlays &&
+                                !state.isTopStories &&
+                                state.isLocalNews),
                             child: _keepChromeAlive(_buildLocationStrip()),
                           ),
                         ),
@@ -1311,5 +1554,111 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
           },
           child: content,
         ));
+  }
+}
+
+/// The animated highlight and hit regions use the same measured split.
+class SpotlightModeToggle extends StatelessWidget {
+  const SpotlightModeToggle({
+    super.key,
+    required this.mainLabel,
+    required this.localLabel,
+    required this.local,
+    required this.onChanged,
+  });
+
+  final String mainLabel, localLabel;
+  final bool local;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = DefaultTextStyle.of(context)
+        .style
+        .copyWith(fontSize: 13, fontWeight: FontWeight.bold);
+    final scaler = MediaQuery.textScalerOf(context);
+    final direction = Directionality.of(context);
+    double measure(String label) {
+      final painter = TextPainter(
+        text: TextSpan(text: label, style: style),
+        textDirection: direction,
+        textScaler: scaler,
+        maxLines: 1,
+      )..layout();
+      final width = painter.width;
+      painter.dispose();
+      return width;
+    }
+
+    final main = measure(mainLabel);
+    final total = main + measure(localLabel);
+    Widget tab(bool isLocal) => Semantics(
+          button: true,
+          selected: local == isLocal,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => onChanged(isLocal),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  isLocal ? localLabel : mainLabel,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: style.copyWith(
+                      color: local == isLocal ? Colors.black : Colors.white70),
+                ),
+              ),
+            ),
+          ),
+        );
+
+    return Container(
+      key: const Key('spotlight_mode_toggle'),
+      width: 192,
+      height: 36,
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.16),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.18)),
+      ),
+      child: LayoutBuilder(builder: (context, constraints) {
+        final width = constraints.maxWidth;
+        // Reserve both tabs' insets, then divide the rest by glyph width.
+        final usable = (width - 40).clamp(0.0, width);
+        final share = total > 0 ? main / total : .5;
+        final split =
+            (width / 2 + usable * (share - .5)).clamp(width * .38, width * .62);
+        return Stack(fit: StackFit.expand, children: [
+          AnimatedPositionedDirectional(
+            duration: const Duration(milliseconds: 250),
+            curve: Curves.easeOutCubic,
+            start: local ? split : 0,
+            width: local ? width - split : split,
+            top: 0,
+            bottom: 0,
+            child: Container(
+              key: const Key('spotlight_mode_highlight'),
+              margin: const EdgeInsets.all(3),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(15),
+                boxShadow: [
+                  BoxShadow(
+                      color: Colors.black.withValues(alpha: .25),
+                      blurRadius: 4,
+                      offset: const Offset(0, 2)),
+                ],
+              ),
+            ),
+          ),
+          Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            SizedBox(width: split, child: tab(false)),
+            Expanded(child: tab(true)),
+          ]),
+        ]);
+      }),
+    );
   }
 }

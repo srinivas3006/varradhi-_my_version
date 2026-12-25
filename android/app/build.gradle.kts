@@ -98,6 +98,8 @@ flutter {
 }
 
 dependencies {
+    implementation("com.android.installreferrer:installreferrer:2.2")
+    implementation("com.google.android.play:integrity:1.3.0")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
     // WindowCompat (edge-to-edge) in MainActivity.
     implementation("androidx.core:core-ktx:1.13.1")

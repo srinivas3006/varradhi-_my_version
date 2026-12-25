@@ -1,24 +1,26 @@
+import 'ad_presentation.dart';
 import 'package:flutter/material.dart';
-import 'package:cached_network_image/cached_network_image.dart';
-import 'package:url_launcher/url_launcher.dart';
 import '../../models/ad_banner.dart';
 import '../../services/ad_manager.dart';
-import '../../theme/app_theme.dart';
-import 'ad_badge.dart';
 import 'ad_viewability_detector.dart';
+import 'ad_advertiser_details.dart';
+import 'full_screen_ad_image.dart';
 
-/// Square / Box ad widget (Aspect ratio: 1:1)
-/// Used between cards or in grid layouts with BoxFit.cover.
+/// A contained creative with a compact payload-backed advertiser caption.
 class BoxAdWidget extends StatefulWidget {
   final AdBanner ad;
   final String placementZone;
   final String? exposureKey;
+  final bool immersive;
+  final VoidCallback? onUnavailable;
 
   const BoxAdWidget({
     super.key,
     required this.ad,
     this.placementZone = 'feed',
     this.exposureKey,
+    this.immersive = false,
+    this.onUnavailable,
   });
 
   @override
@@ -27,80 +29,63 @@ class BoxAdWidget extends StatefulWidget {
 
 class _BoxAdWidgetState extends State<BoxAdWidget> {
   bool _hasError = false;
+  @override
+  void didUpdateWidget(covariant BoxAdWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.ad.offerKey != widget.ad.offerKey ||
+        oldWidget.ad.imageUrl != widget.ad.imageUrl) {
+      _hasError = false;
+    }
+  }
+
+  void _failed() {
+    if (!mounted || _hasError) return;
+    setState(() => _hasError = true);
+    widget.onUnavailable?.call();
+  }
 
   Future<void> _handleTap() async {
-    AdManager.instance
-        .recordClick(widget.ad, placementZone: widget.placementZone);
-    if (widget.ad.destinationUrl.isNotEmpty) {
-      final uri = Uri.tryParse(widget.ad.destinationUrl);
-      if (uri != null && await canLaunchUrl(uri)) {
-        await launchUrl(uri, mode: LaunchMode.externalApplication);
-      }
-    }
+    await AdManager.instance
+        .openAd(widget.ad, placementZone: widget.placementZone);
   }
 
   @override
   Widget build(BuildContext context) {
     if (_hasError) return const SizedBox.shrink();
 
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-
     return AdViewabilityDetector(
       ad: widget.ad,
       placementZone: widget.placementZone,
       exposureKey: widget.exposureKey,
-      child: Container(
-        margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        clipBehavior: Clip.antiAlias,
-        decoration: BoxDecoration(
-          color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(
-            color: isDark
-                ? Colors.white.withValues(alpha: 0.08)
-                : Colors.black.withValues(alpha: 0.06),
-          ),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: isDark ? 0.25 : 0.05),
-              blurRadius: 10,
-              offset: const Offset(0, 3),
+      child: widget.immersive
+          ? InkWell(
+              onTap: widget.ad.hasDestination ? _handleTap : null,
+              child: Column(children: [
+                Expanded(
+                    child: FullScreenAdImage(
+                        imageUrl: widget.ad.imageUrl,
+                        errorBuilder: (_) {
+                          WidgetsBinding.instance
+                              .addPostFrameCallback((_) => _failed());
+                          return const SizedBox.shrink();
+                        })),
+                AdAdvertiserDetails(
+                    ad: widget.ad, onTap: _handleTap, immersive: true),
+              ]))
+          : AdSurface(
+              child: InkWell(
+                onTap: widget.ad.hasDestination ? _handleTap : null,
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      AdArtwork(
+                          imageUrl: widget.ad.imageUrl,
+                          ratio: 6 / 5,
+                          onError: _failed),
+                      AdAdvertiserDetails(ad: widget.ad, onTap: _handleTap),
+                    ]),
+              ),
             ),
-          ],
-        ),
-        child: AspectRatio(
-          aspectRatio: 1.0, // Fixed 1:1 square ratio
-          child: InkWell(
-            onTap: _handleTap,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                AdBadge.positioned(),
-                CachedNetworkImage(
-                  imageUrl: widget.ad.imageUrl,
-                  fit: BoxFit.cover,
-                  placeholder: (context, url) => Container(
-                    color: isDark ? Colors.white10 : AppColors.chipBg,
-                    child: const Center(
-                      child: SizedBox(
-                        width: 24,
-                        height: 24,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      ),
-                    ),
-                  ),
-                  errorWidget: (context, url, error) {
-                    WidgetsBinding.instance.addPostFrameCallback((_) {
-                      if (mounted) setState(() => _hasError = true);
-                    });
-                    return const SizedBox.shrink();
-                  },
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
     );
   }
 }

@@ -25,9 +25,11 @@ class RewardWallet {
   final int lifetimeEarnedCoins;
   final double coinValueRupees;
   final double availableValueRupees;
+  final String? recordedAvailable;
   final int minimumWithdrawalCoins;
 
   RewardWallet({
+    this.recordedAvailable,
     required this.availableCoins,
     required this.lockedCoins,
     required this.redeemedCoins,
@@ -38,20 +40,33 @@ class RewardWallet {
   });
 
   factory RewardWallet.fromJson(Map<String, dynamic> json) {
+    final available = json['available_coins'];
+    final minimum = json['minimum_withdrawal_coins'];
+    final rate = double.tryParse('${json['coin_value_rupees']}');
+    final spendable = double.tryParse('${json['available_value_rupees']}');
+    // Incomplete wallet responses cannot authorize a payout or price coins.
+    if (available is! int ||
+        available < 0 ||
+        minimum is! int ||
+        minimum < 1 ||
+        rate == null ||
+        !rate.isFinite ||
+        rate <= 0 ||
+        spendable == null ||
+        !spendable.isFinite ||
+        spendable < 0) {
+      throw const FormatException('Invalid wallet balance or withdrawal terms');
+    }
     return RewardWallet(
-      availableCoins: (json['available_coins'] as num?)?.toInt() ?? 0,
+      recordedAvailable: json['available_value_rupees']?.toString(),
+      availableCoins: available,
       lockedCoins: (json['locked_coins'] as num?)?.toInt() ?? 0,
       redeemedCoins: (json['redeemed_coins'] as num?)?.toInt() ?? 0,
       lifetimeEarnedCoins:
           (json['lifetime_earned_coins'] as num?)?.toInt() ?? 0,
-      coinValueRupees:
-          double.tryParse(json['coin_value_rupees']?.toString() ?? '1.0') ??
-              1.0,
-      availableValueRupees: double.tryParse(
-              json['available_value_rupees']?.toString() ?? '0.0') ??
-          0.0,
-      minimumWithdrawalCoins:
-          (json['minimum_withdrawal_coins'] as num?)?.toInt() ?? 100,
+      coinValueRupees: rate,
+      availableValueRupees: spendable,
+      minimumWithdrawalCoins: minimum,
     );
   }
 }
@@ -239,7 +254,12 @@ class RewardTransaction {
   final String? note;
   final DateTime createdAt;
 
+  bool get isGrowthBonus => type == 'earn_reporter_growth_bonus';
+  final String? growthMonth, growthPercent, recordedValue;
   RewardTransaction({
+    this.growthMonth,
+    this.growthPercent,
+    this.recordedValue,
     required this.id,
     required this.type,
     required this.coins,
@@ -257,6 +277,9 @@ class RewardTransaction {
         ? Map<String, dynamic>.from(json['metadata'] as Map)
         : const <String, dynamic>{};
     return RewardTransaction(
+      growthMonth: meta['month']?.toString(),
+      growthPercent: meta['percent']?.toString(),
+      recordedValue: json['value_rupees']?.toString(),
       id: json['id']?.toString() ?? '',
       type: (json['transaction_type'] ?? json['type'] ?? 'earned')
           .toString()

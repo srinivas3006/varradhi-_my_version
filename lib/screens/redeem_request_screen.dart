@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:dio/dio.dart';
 import '../services/api_service.dart';
+import '../state/app_state.dart';
+import '../features/growth/growth_api.dart' show GrowthError;
 import '../theme/app_theme.dart';
 
 /// Withdrawal request (POST /api/v1/rewards/payouts/).
@@ -16,14 +18,16 @@ class RedeemRequestScreen extends StatefulWidget {
 
   const RedeemRequestScreen({
     super.key,
-    this.minimumCoins = 100,
-    this.availableCoins = 100,
-    this.coinValue = 1.0,
+    required this.minimumCoins,
+    required this.availableCoins,
+    required this.coinValue,
   });
 
   @override
   State<RedeemRequestScreen> createState() => _RedeemRequestScreenState();
 }
+
+enum PayoutResult { submitted, uncertain }
 
 enum PayoutMethod { upi, phonepe }
 
@@ -44,7 +48,11 @@ String payoutErrorMessage(Object error, Map<String, String> fieldErrors) {
     details.forEach((field, v) {
       final msgs = v is List ? v.map((e) => e.toString()) : [v.toString()];
       final text = msgs.where((m) => m.trim().isNotEmpty).join(' ');
-      if (text.isEmpty) return;
+      if (text.isEmpty || field == 'error_code') return;
+      if (field == 'non_field_errors' &&
+          text.contains('Provide payout mobile, UPI ID, or account name.')) {
+        fieldErrors['payout_contact'] = text;
+      }
       fieldErrors[field.toString()] = text;
       all.add(text);
     });
@@ -77,6 +85,9 @@ class _RedeemRequestScreenState extends State<RedeemRequestScreen> {
   final _mobileController = TextEditingController();
   final _accountNameController = TextEditingController();
   PayoutMethod _method = PayoutMethod.upi;
+  final _epoch = AppState.instance.accountEpoch;
+  bool get _current =>
+      AppState.instance.isLoggedIn && AppState.instance.accountEpoch == _epoch;
   bool _isSubmitting = false;
   bool _cooldown = false;
   String? _error;
@@ -97,6 +108,10 @@ class _RedeemRequestScreenState extends State<RedeemRequestScreen> {
 
   Future<void> _submit() async {
     if (_isSubmitting || _cooldown) return;
+    if (!_current) {
+      Navigator.of(context).pop();
+      return;
+    }
     final coins = _coins;
     final upi = _upiController.text.trim();
     final mobile = _mobileController.text.trim();
@@ -134,7 +149,7 @@ class _RedeemRequestScreenState extends State<RedeemRequestScreen> {
     });
 
     try {
-      await ApiService.instance.createRewardPayout({
+      final payout = await ApiService.instance.createRewardPayout({
         'coins_requested': coins,
         'payout_method': _method == PayoutMethod.upi ? 'UPI' : 'PHONEPE',
         'payout_upi_id': _method == PayoutMethod.upi ? upi : '',
@@ -143,13 +158,17 @@ class _RedeemRequestScreenState extends State<RedeemRequestScreen> {
         'user_notes': 'Payout request from Android App',
       });
 
+      if (mounted && !_current) {
+        Navigator.of(context).pop();
+        return;
+      }
       if (mounted) {
         final messenger = ScaffoldMessenger.of(context);
-        Navigator.of(context).pop(true);
+        Navigator.of(context).pop(PayoutResult.submitted);
         messenger.showSnackBar(
           SnackBar(
             content: Text(
-                '${_rupees(coins! * widget.coinValue)} విత్‌డ్రా అభ్యర్థన పంపబడింది. చెల్లించే వరకు $coins కాయిన్లు హోల్డ్‌లో ఉంటాయి.'),
+                '\u20b9${payout['amount_rupees'] ?? ''} విత్‌డ్రా అభ్యర్థన పంపబడింది. చెల్లించే వరకు $coins కాయిన్లు హోల్డ్‌లో ఉంటాయి.'),
             backgroundColor: const Color(0xFF10B981),
             behavior: SnackBarBehavior.floating,
           ),
@@ -157,9 +176,23 @@ class _RedeemRequestScreenState extends State<RedeemRequestScreen> {
       }
     } catch (e) {
       if (!mounted) return;
+      if (!_current) {
+        Navigator.of(context).pop();
+        return;
+      }
       final fields = <String, String>{};
       final msg = payoutErrorMessage(e, fields);
       final code = e is DioException ? e.response?.statusCode : null;
+      if (code == null || code >= 500 || code == 408) {
+        // An ambiguous POST can have created a hold. Return to the wallet's
+        // withdrawal tab to reload history instead of offering a duplicate.
+        final messenger = ScaffoldMessenger.of(context);
+        Navigator.of(context).pop(PayoutResult.uncertain);
+        messenger.showSnackBar(const SnackBar(
+            content:
+                Text('Check withdrawal history before submitting again.')));
+        return;
+      }
       setState(() {
         _isSubmitting = false;
         _fieldErrors = fields;
@@ -168,7 +201,8 @@ class _RedeemRequestScreenState extends State<RedeemRequestScreen> {
         _cooldown = code == 429;
       });
       if (code == 429) {
-        Future.delayed(const Duration(seconds: 30), () {
+        final wait = e is DioException ? GrowthError.from(e).retry : null;
+        Future.delayed(wait ?? const Duration(seconds: 30), () {
           if (mounted) setState(() => _cooldown = false);
         });
       }
@@ -212,189 +246,198 @@ class _RedeemRequestScreenState extends State<RedeemRequestScreen> {
     final coins = _coins ?? 0;
     final amount = _rupees(coins * widget.coinValue);
 
-    return Scaffold(
-      backgroundColor: Theme.of(context).scaffoldBackgroundColor,
-      appBar: AppBar(
-        title: const Text('విత్‌డ్రా అభ్యర్థన'),
-        elevation: 0,
-      ),
-      body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Container(
-                padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  color: isDark
-                      ? const Color(0xFF2C2412)
-                      : const Color(0xFFFFF4E0),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(
-                      color: const Color(0xFFFFD98E).withValues(alpha: 0.5)),
-                ),
-                child: Row(
-                  children: [
-                    const Icon(Icons.monetization_on,
-                        color: Color(0xFFE8A312), size: 28),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'మీకు వచ్చేది: $amount',
-                            key: const Key('redeem_amount'),
-                            style: const TextStyle(
-                                fontWeight: FontWeight.w900, fontSize: 17),
+    return PopScope<PayoutResult>(
+        canPop: !_isSubmitting,
+        child: Scaffold(
+          backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+          appBar: AppBar(
+            title: const Text('విత్‌డ్రా అభ్యర్థన'),
+            elevation: 0,
+          ),
+          body: SafeArea(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: isDark
+                          ? const Color(0xFF2C2412)
+                          : const Color(0xFFFFF4E0),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                          color:
+                              const Color(0xFFFFD98E).withValues(alpha: 0.5)),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.monetization_on,
+                            color: Color(0xFFE8A312), size: 28),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'మీకు వచ్చేది: $amount',
+                                key: const Key('redeem_amount'),
+                                style: const TextStyle(
+                                    fontWeight: FontWeight.w900, fontSize: 17),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                'అందుబాటులో ${widget.availableCoins} కాయిన్లు · 1 కాయిన్ = ${_rupees(widget.coinValue)} · కనీసం ${widget.minimumCoins}',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color:
+                                      isDark ? Colors.white70 : Colors.black87,
+                                ),
+                              ),
+                            ],
                           ),
-                          const SizedBox(height: 2),
-                          Text(
-                            'అందుబాటులో ${widget.availableCoins} కాయిన్లు · 1 కాయిన్ = ${_rupees(widget.coinValue)} · కనీసం ${widget.minimumCoins}',
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              color: isDark ? Colors.white70 : Colors.black87,
-                            ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  _label('ఎన్ని కాయిన్లు? *'),
+                  TextField(
+                    key: const Key('redeem_coins'),
+                    controller: _coinsController,
+                    enabled: !_isSubmitting,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    decoration: _decoration(
+                        isDark,
+                        '${widget.minimumCoins} – ${widget.availableCoins}',
+                        Icons.toll_outlined,
+                        _fieldErrors['coins_requested']),
+                  ),
+                  const SizedBox(height: 18),
+                  _label('ఎక్కడికి పంపాలి? *'),
+                  SegmentedButton<PayoutMethod>(
+                    key: const Key('redeem_method'),
+                    segments: const [
+                      ButtonSegment(
+                          value: PayoutMethod.upi,
+                          label: Text('UPI ID'),
+                          icon: Icon(Icons.account_balance_wallet_outlined)),
+                      ButtonSegment(
+                          value: PayoutMethod.phonepe,
+                          label: Text('PhonePe నంబర్'),
+                          icon: Icon(Icons.phone_android_rounded)),
+                    ],
+                    selected: {_method},
+                    onSelectionChanged: _isSubmitting
+                        ? null
+                        : (s) => setState(() {
+                              _method = s.first;
+                              _fieldErrors = {};
+                            }),
+                  ),
+                  const SizedBox(height: 14),
+                  if (_method == PayoutMethod.upi)
+                    TextField(
+                      key: const Key('redeem_upi'),
+                      controller: _upiController,
+                      enabled: !_isSubmitting,
+                      decoration: _decoration(
+                          isDark,
+                          'ఉదా: yourname@oksbi లేదా mobile@upi',
+                          Icons.alternate_email_rounded,
+                          _fieldErrors['payout_upi_id'] ??
+                              _fieldErrors['payout_contact']),
+                    )
+                  else
+                    TextField(
+                      key: const Key('redeem_mobile'),
+                      controller: _mobileController,
+                      enabled: !_isSubmitting,
+                      keyboardType: TextInputType.phone,
+                      maxLength: 10,
+                      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                      decoration: _decoration(
+                          isDark,
+                          'PhonePe మొబైల్ నంబర్',
+                          Icons.phone_rounded,
+                          _fieldErrors['payout_mobile'] ??
+                              _fieldErrors['payout_contact']),
+                    ),
+                  const SizedBox(height: 16),
+                  _label('ఖాతాదారుని పేరు (ఐచ్ఛికం)'),
+                  TextField(
+                    controller: _accountNameController,
+                    enabled: !_isSubmitting,
+                    decoration: _decoration(
+                        isDark,
+                        'బ్యాంక్ / UPI రికార్డుల ప్రకారం',
+                        Icons.person_outline,
+                        _fieldErrors['payout_account_name']),
+                  ),
+                  if (_error != null) ...[
+                    const SizedBox(height: 14),
+                    Container(
+                      key: const Key('redeem_error'),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: Colors.red.withValues(alpha: 0.1),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                            color: Colors.redAccent.withValues(alpha: 0.3)),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.error_outline,
+                              color: Colors.redAccent, size: 18),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(_error!,
+                                style: const TextStyle(
+                                    color: Colors.redAccent, fontSize: 12.5)),
                           ),
                         ],
                       ),
                     ),
                   ],
-                ),
-              ),
-              const SizedBox(height: 24),
-              _label('ఎన్ని కాయిన్లు? *'),
-              TextField(
-                key: const Key('redeem_coins'),
-                controller: _coinsController,
-                enabled: !_isSubmitting,
-                keyboardType: TextInputType.number,
-                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                decoration: _decoration(
-                    isDark,
-                    '${widget.minimumCoins} – ${widget.availableCoins}',
-                    Icons.toll_outlined,
-                    _fieldErrors['coins_requested']),
-              ),
-              const SizedBox(height: 18),
-              _label('ఎక్కడికి పంపాలి? *'),
-              SegmentedButton<PayoutMethod>(
-                key: const Key('redeem_method'),
-                segments: const [
-                  ButtonSegment(
-                      value: PayoutMethod.upi,
-                      label: Text('UPI ID'),
-                      icon: Icon(Icons.account_balance_wallet_outlined)),
-                  ButtonSegment(
-                      value: PayoutMethod.phonepe,
-                      label: Text('PhonePe నంబర్'),
-                      icon: Icon(Icons.phone_android_rounded)),
-                ],
-                selected: {_method},
-                onSelectionChanged: _isSubmitting
-                    ? null
-                    : (s) => setState(() {
-                          _method = s.first;
-                          _fieldErrors = {};
-                        }),
-              ),
-              const SizedBox(height: 14),
-              if (_method == PayoutMethod.upi)
-                TextField(
-                  key: const Key('redeem_upi'),
-                  controller: _upiController,
-                  enabled: !_isSubmitting,
-                  decoration: _decoration(
-                      isDark,
-                      'ఉదా: yourname@oksbi లేదా mobile@upi',
-                      Icons.alternate_email_rounded,
-                      _fieldErrors['payout_upi_id']),
-                )
-              else
-                TextField(
-                  key: const Key('redeem_mobile'),
-                  controller: _mobileController,
-                  enabled: !_isSubmitting,
-                  keyboardType: TextInputType.phone,
-                  maxLength: 10,
-                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                  decoration: _decoration(isDark, 'PhonePe మొబైల్ నంబర్',
-                      Icons.phone_rounded, _fieldErrors['payout_mobile']),
-                ),
-              const SizedBox(height: 16),
-              _label('ఖాతాదారుని పేరు (ఐచ్ఛికం)'),
-              TextField(
-                controller: _accountNameController,
-                enabled: !_isSubmitting,
-                decoration: _decoration(
-                    isDark,
-                    'బ్యాంక్ / UPI రికార్డుల ప్రకారం',
-                    Icons.person_outline,
-                    _fieldErrors['payout_account_name']),
-              ),
-              if (_error != null) ...[
-                const SizedBox(height: 14),
-                Container(
-                  key: const Key('redeem_error'),
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: Colors.red.withValues(alpha: 0.1),
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(
-                        color: Colors.redAccent.withValues(alpha: 0.3)),
-                  ),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.error_outline,
-                          color: Colors.redAccent, size: 18),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(_error!,
-                            style: const TextStyle(
-                                color: Colors.redAccent, fontSize: 12.5)),
+                  const SizedBox(height: 28),
+                  SizedBox(
+                    width: double.infinity,
+                    height: 52,
+                    child: ElevatedButton(
+                      key: const Key('redeem_submit'),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppColors.primary,
+                        foregroundColor: Colors.white,
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14)),
+                        elevation: 0,
                       ),
-                    ],
+                      onPressed: _isSubmitting || _cooldown ? null : _submit,
+                      child: _isSubmitting
+                          ? const SizedBox(
+                              width: 22,
+                              height: 22,
+                              child: CircularProgressIndicator(
+                                  strokeWidth: 2.5, color: Colors.white),
+                            )
+                          : Text('$amount విత్‌డ్రా చేయండి',
+                              style: const TextStyle(
+                                  fontSize: 15, fontWeight: FontWeight.w700)),
+                    ),
                   ),
-                ),
-              ],
-              const SizedBox(height: 28),
-              SizedBox(
-                width: double.infinity,
-                height: 52,
-                child: ElevatedButton(
-                  key: const Key('redeem_submit'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppColors.primary,
-                    foregroundColor: Colors.white,
-                    shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(14)),
-                    elevation: 0,
+                  const SizedBox(height: 16),
+                  const Text(
+                    'అభ్యర్థన పంపగానే ఆ కాయిన్లు హోల్డ్‌లోకి వెళ్తాయి. అడ్మిన్ ధృవీకరించి చెల్లించిన తర్వాత "విత్‌డ్రాలు"లో రిఫరెన్స్ నంబర్ కనిపిస్తుంది. తిరస్కరిస్తే కాయిన్లు తిరిగి మీ బ్యాలెన్స్‌కి వస్తాయి.',
+                    style: TextStyle(
+                        fontSize: 12, color: AppColors.textMuted, height: 1.4),
                   ),
-                  onPressed: _isSubmitting || _cooldown ? null : _submit,
-                  child: _isSubmitting
-                      ? const SizedBox(
-                          width: 22,
-                          height: 22,
-                          child: CircularProgressIndicator(
-                              strokeWidth: 2.5, color: Colors.white),
-                        )
-                      : Text('$amount విత్‌డ్రా చేయండి',
-                          style: const TextStyle(
-                              fontSize: 15, fontWeight: FontWeight.w700)),
-                ),
+                ],
               ),
-              const SizedBox(height: 16),
-              const Text(
-                'అభ్యర్థన పంపగానే ఆ కాయిన్లు హోల్డ్‌లోకి వెళ్తాయి. అడ్మిన్ ధృవీకరించి చెల్లించిన తర్వాత "విత్‌డ్రాలు"లో రిఫరెన్స్ నంబర్ కనిపిస్తుంది. తిరస్కరిస్తే కాయిన్లు తిరిగి మీ బ్యాలెన్స్‌కి వస్తాయి.',
-                style: TextStyle(
-                    fontSize: 12, color: AppColors.textMuted, height: 1.4),
-              ),
-            ],
+            ),
           ),
-        ),
-      ),
-    );
+        ));
   }
 
   @override

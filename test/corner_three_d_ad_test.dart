@@ -1,3 +1,7 @@
+import 'ad_experience_test.dart' as fixture;
+import 'package:vaaradhi/state/app_state.dart';
+import 'package:vaaradhi/core/network/dio_client.dart';
+import 'package:vaaradhi/core/ads/ad_presentation_ownership.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -9,26 +13,22 @@ import 'package:vaaradhi/widgets/ads/floating_three_d_ad.dart';
 
 AdBanner _ad(String id, String type,
         {String image = '', String video = '', String style = ''}) =>
-    AdBanner(
-      id: id,
-      title: 'Ad $id',
-      imageUrl: image.isEmpty ? 'https://cdn.test/$id.jpg' : image,
-      videoUrl: video,
-      destinationUrl: '',
-      adType: type,
-      placementZone: 'feed',
-      targetScope: 'global',
-      displayFrequency: 5,
-      ctr: 0,
-      displayStyle: style,
-    );
+    fixture.offer(type, 'feed', destination: '').copyWith(
+        id: id,
+        displayStyle: style,
+        videoUrl: video,
+        imageUrl: image.isEmpty ? 'https://cdn.test/$id.jpg' : image);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final pacer = AdPacer.instance;
 
   setUp(() {
+    AppState.instance.deviceId = 'isolated-ad-test';
     SharedPreferences.setMockInitialValues({});
+    final previous = ApiClient.instance.dio.httpClientAdapter;
+    ApiClient.instance.dio.httpClientAdapter = fixture.TraceApi();
+    addTearDown(() => ApiClient.instance.dio.httpClientAdapter = previous);
     pacer.resetForTest();
   });
 
@@ -42,14 +42,13 @@ void main() {
   }
 
   group('pool and formats', () {
-    test('3D ads and video ads play in the corner; video keeps its feed slot',
-        () {
+    test('Only 3D ads float and video keeps its feed slot', () {
       final ads = [
         _ad('b', 'banner'),
         _ad('d', 'three_d'),
         _ad('v', 'video', video: 'https://cdn.test/v.mp4'),
       ];
-      expect(HomeAds.corner3d(ads).map((a) => a.id), ['d', 'v']);
+      expect(HomeAds.corner3d(ads).map((a) => a.id), ['d']);
       expect(HomeAds.inline(ads).map((a) => a.id), ['b', 'v']);
     });
 
@@ -85,11 +84,16 @@ void main() {
     });
   });
 
-  group('overlay above every screen', () {
+  group('overlay on eligible routes', () {
     Future<void> pump(WidgetTester tester, List<AdBanner> ads) async {
       tester.view.physicalSize = const Size(1080, 2400);
       tester.view.devicePixelRatio = 3;
       addTearDown(tester.view.reset);
+      final ownership = AdPresentationOwnership.instance;
+      ownership.routeChanged(MaterialPageRoute<void>(
+          settings: const RouteSettings(name: '/spotlight'),
+          builder: (_) => const SizedBox()));
+      addTearDown(() => ownership.routeChanged(null));
       // Mounted like main.dart does: in MaterialApp.builder, above the
       // Navigator (no Overlay there).
       await tester.pumpWidget(MaterialApp(
@@ -174,4 +178,3 @@ void main() {
     });
   });
 }
-

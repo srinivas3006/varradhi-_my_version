@@ -3,10 +3,12 @@ import '../core/ads/ad_insertion.dart';
 import '../core/ads/ad_placement.dart';
 export '../core/ads/ad_insertion.dart' show FeedPresentationItem;
 import 'package:flutter/foundation.dart';
-import '../core/ads/ad_event_queue.dart';
+import '../core/ads/ad_exposure_tracker.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../core/ads/ad_type_resolver.dart';
 import '../models/ad_banner.dart';
 import '../repositories/ad_repository.dart';
+import '../core/ads/ad_host_capabilities.dart';
 
 /// Central advertisement orchestrator.
 ///
@@ -42,9 +44,9 @@ class AdManager extends ChangeNotifier {
 
   /// Emitted events deduplication set: {adId_zone_eventType_exposureContext}
   final Set<String> _emittedEvents = <String>{};
+  final Map<String, DateTime> _impressionExpiry = {};
 
   /// Session impression telemetry; backend eligibility enforces daily caps.
-  final Map<String, int> _adImpressionCounts = {};
 
   // --- Configurable Thresholds (exposed for testing) ---
   Duration minSessionAgeForInterstitial = const Duration(minutes: 2);
@@ -70,7 +72,7 @@ class AdManager extends ChangeNotifier {
     _activeVideoCount = 0;
     _recentAdIds.clear();
     _emittedEvents.clear();
-    _adImpressionCounts.clear();
+    _impressionExpiry.clear();
     notifyListeners();
   }
 
@@ -143,7 +145,9 @@ class AdManager extends ChangeNotifier {
     required int contentIndex,
     int displayFrequency = 5,
   }) {
-    if (contentIndex < 0) return false;
+    if (contentIndex < 0) {
+      return false;
+    }
     final freq = displayFrequency > 0 ? displayFrequency : 5;
     return (contentIndex + 1) % freq == 0;
   }
@@ -154,11 +158,15 @@ class AdManager extends ChangeNotifier {
     String? preferType,
     List<String>? excludeIds,
   }) {
-    if (pool.isEmpty) return null;
+    if (pool.isEmpty) {
+      return null;
+    }
 
     // Filter to supported types
     var candidates = pool.where(AdTypeResolver.isSupported).toList();
-    if (candidates.isEmpty) return null;
+    if (candidates.isEmpty) {
+      return null;
+    }
 
     // If preferred type specified, prioritize it
     if (preferType != null) {
@@ -172,7 +180,9 @@ class AdManager extends ChangeNotifier {
 
     // The backend owns daily eligibility, including the global default for zero.
     // Session counts must not masquerade as a persisted daily cap.
-    if (candidates.isEmpty) return null;
+    if (candidates.isEmpty) {
+      return null;
+    }
 
     final combinedRecent = <String>{..._recentAdIds, ...?excludeIds};
 
@@ -204,7 +214,6 @@ class AdManager extends ChangeNotifier {
   /// Marks an ad as shown to update recent history and session counters.
   void markAdShown(AdBanner ad, {bool isInterstitial = false}) {
     _adsShownThisSession++;
-    _adImpressionCounts[ad.id] = (_adImpressionCounts[ad.id] ?? 0) + 1;
 
     _recentAdIds.remove(ad.id);
     _recentAdIds.add(ad.id);
@@ -242,92 +251,96 @@ class AdManager extends ChangeNotifier {
   // --- Event Tracking & Deduplication ---
 
   String _buildEventKey(
-      String adId, String zone, String eventType, String contextKey) {
-    return '${adId}_${AdPlacement.canonical(zone)}_${eventType}_$contextKey';
-  }
+          String adId, String zone, String eventType, String contextKey) =>
+      '${adId}_${AdPlacement.canonical(zone)}_${eventType}_$contextKey';
 
-  /// Records an ad impression event (deduplicated per exposure key).
-  void recordImpression(
-    AdBanner ad, {
-    String placementZone = 'feed',
-    String? contextKey,
-  }) {
-    final key = _buildEventKey(
-        ad.id, placementZone, 'impression', contextKey ?? 'default');
-    if (_emittedEvents.contains(key)) {
-      return; // Already tracked for this exposure
-    }
-
-    _emittedEvents.add(key);
-    AdRepository.instance.clearCache();
-    markAdShown(ad, isInterstitial: ad.isInterstitial || ad.isFullScreen);
-    AdEventQueue.instance.enqueue(
-      adId: ad.id,
-      eventType: 'impression',
-      placementZone: placementZone,
-    );
-  }
-
-  /// Records a viewability event (deduplicated per exposure key).
-  void recordViewability(
-    AdBanner ad, {
-    String placementZone = 'feed',
-    String? contextKey,
-  }) {
-    final key = _buildEventKey(
-        ad.id, placementZone, 'viewability', contextKey ?? 'default');
-    if (_emittedEvents.contains(key)) {
+  void recordImpression(AdBanner ad,
+      {String placementZone = 'feed', String? contextKey}) {
+    if (!AdExposureTracker.instance
+        .valid(ad, AdPlacement.canonical(placementZone))) {
       return;
     }
-
-    _emittedEvents.add(key);
-    AdEventQueue.instance.enqueue(
-      adId: ad.id,
-      eventType: 'viewability',
-      placementZone: placementZone,
-    );
+    final key = '${ad.exposureId}:impression';
+    final expired = _impressionExpiry.entries
+        .where((e) => !e.value.isAfter(DateTime.now()))
+        .map((e) => e.key)
+        .toList();
+    for (final old in expired) {
+      _emittedEvents.remove(old);
+      _impressionExpiry.remove(old);
+    }
+    _impressionExpiry[key] = ad.exposureExpiresAt!;
+    if (_emittedEvents.add(key)) {
+      markAdShown(ad, isInterstitial: ad.isInterstitial || ad.isFullScreen);
+    }
+    AdExposureTracker.instance.rendered(ad);
   }
 
-  /// Records a user click on an advertisement.
-  void recordClick(AdBanner ad, {String placementZone = 'feed'}) {
-    AdEventQueue.instance.enqueue(
-      adId: ad.id,
-      eventType: 'click',
-      placementZone: placementZone,
-    );
+  void recordViewability(AdBanner ad,
+      {String placementZone = 'feed',
+      String? contextKey,
+      double visibleFraction = 0,
+      int visibleDurationMs = 0}) {
+    final minimum = ad.adType.toLowerCase() == 'video' ? 2000 : 1000;
+    if (visibleFraction < .5 ||
+        visibleDurationMs < minimum ||
+        !AdExposureTracker.instance
+            .valid(ad, AdPlacement.canonical(placementZone))) {
+      return;
+    }
+    AdExposureTracker.instance.event(ad, 'viewability', values: {
+      'visible_fraction': visibleFraction.clamp(0.0, 1.0),
+      'visible_duration_ms': visibleDurationMs,
+    });
   }
 
-  /// Records user dismissing an advertisement (e.g. Closing spotlight or interstitial).
-  void recordDismiss(AdBanner ad, {String placementZone = 'feed'}) {
-    AdEventQueue.instance.enqueue(
-      adId: ad.id,
-      eventType: 'dismiss',
-      placementZone: placementZone,
-    );
+  Future<Uri?> recordClick(AdBanner ad, {String placementZone = 'feed'}) async {
+    if (!AdExposureTracker.instance
+        .valid(ad, AdPlacement.canonical(placementZone))) {
+      return null;
+    }
+    return AdExposureTracker.instance.click(ad);
   }
 
-  /// Records user skipping an advertisement.
-  void recordSkip(AdBanner ad, {String placementZone = 'feed'}) {
-    AdEventQueue.instance.enqueue(
-      adId: ad.id,
-      eventType: 'skip',
-      placementZone: placementZone,
-    );
+  Future<bool> openAd(AdBanner ad, {String placementZone = 'feed'}) async {
+    if (!ad.hasDestination) return false;
+    final destination = await recordClick(ad, placementZone: placementZone);
+    if (destination == null) {
+      return false;
+    }
+    try {
+      return await launchUrl(destination, mode: LaunchMode.externalApplication);
+    } catch (e) {
+      debugPrint('[Ad] could not open bound destination: $e');
+      return false;
+    }
+  }
+
+  void recordDismiss(AdBanner ad, {String placementZone = 'feed'}) =>
+      _interaction(ad, 'dismiss', placementZone);
+  void recordSkip(AdBanner ad, {String placementZone = 'feed'}) =>
+      _interaction(ad, 'skip', placementZone);
+  void _interaction(AdBanner ad, String type, String zone) {
+    if (AdExposureTracker.instance.valid(ad, AdPlacement.canonical(zone))) {
+      AdExposureTracker.instance.event(ad, type);
+    }
   }
 
   /// Marks a video ad as watched to the end, once per exposure.
   ///
-  /// Kept on the device for now: the backend's event list (impression,
-  /// viewability, click, dismiss, skip, hide) has no `complete` type yet,
-  /// and an unknown type would only be rejected and retried. Once the
-  /// backend accepts it, enqueue it here.
+  /// Local playback UI state only. AdVideoMeasurement sends the measured
+  /// v2 video milestones and final watch event.
   void recordComplete(
     AdBanner ad, {
     String placementZone = 'feed',
     String? contextKey,
   }) {
-    _emittedEvents.add(_buildEventKey(
-        ad.id, placementZone, 'complete', contextKey ?? 'default'));
+    final key = _buildEventKey(
+        ad.id, placementZone, 'complete', contextKey ?? 'default');
+    _emittedEvents.add(key);
+    if (ad.exposureExpiresAt != null) {
+      _impressionExpiry[key] = ad.exposureExpiresAt!;
+    }
     debugPrint('[AdManager] video ad ${ad.id} watched to the end');
   }
 
@@ -341,13 +354,8 @@ class AdManager extends ChangeNotifier {
           ad.id, placementZone, 'complete', contextKey ?? 'default'));
 
   /// Records user hiding an advertisement.
-  void recordHide(AdBanner ad, {String placementZone = 'feed'}) {
-    AdEventQueue.instance.enqueue(
-      adId: ad.id,
-      eventType: 'hide',
-      placementZone: placementZone,
-    );
-  }
+  void recordHide(AdBanner ad, {String placementZone = 'feed'}) =>
+      _interaction(ad, 'hide', placementZone);
 
   /// Fetches ads for a specific zone via [AdRepository].
   Future<List<AdBanner>> getAdsForZone(
@@ -357,12 +365,19 @@ class AdManager extends ChangeNotifier {
     bool forceRefresh = false,
   }) async {
     try {
-      final res = await AdRepository.instance.getAds(
-        placementZone: placementZone,
-        scope: scope,
-        areaId: areaId,
-        forceRefresh: forceRefresh,
-      );
+      final zone = AdPlacement.canonical(placementZone);
+      final res =
+          const {'splash', 'home_top', 'article', 'article_end'}.contains(zone)
+              ? await AdRepository.instance.decision(
+                  placementZone: zone,
+                  scope: scope,
+                  slot: '${zone}_single',
+                  host: AdHostCapabilities.fixedZone(zone))
+              : await AdRepository.instance.getAds(
+                  placementZone: zone,
+                  scope: scope,
+                  areaId: areaId,
+                  forceRefresh: forceRefresh);
       return res.data ?? [];
     } catch (_) {
       return [];

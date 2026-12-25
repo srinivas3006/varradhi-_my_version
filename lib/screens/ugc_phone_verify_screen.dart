@@ -295,11 +295,15 @@ class _UgcPhoneVerifyScreenState extends State<UgcPhoneVerifyScreen> {
         const SizedBox(height: 20),
         _primaryButton(
           key: const Key('ugc-verify-send'),
-          label: _t('OTP పంపండి', 'Send OTP'),
+          label: _c.resendSecondsLeft > 0
+              ? _t('మళ్లీ పంపడానికి ${_c.resendSecondsLeft}s',
+                  'Resend in ${_c.resendSecondsLeft}s')
+              : _t('OTP పంపండి', 'Send OTP'),
           busy: sending,
           busyLabel: _t('OTP పంపుతోంది…', 'Sending OTP…'),
-          onPressed:
-              IndianMobile.isValid(_c.mobile) && !_c.isBusy ? _sendCode : null,
+          onPressed: IndianMobile.isValid(_c.mobile) && _c.canResend
+              ? _sendCode
+              : null,
         ),
       ],
     );
@@ -376,7 +380,7 @@ class _UgcPhoneVerifyScreenState extends State<UgcPhoneVerifyScreen> {
     if (_c.resendSecondsLeft > 0) {
       final s = _c.resendSecondsLeft;
       return Text(
-        '${_t('మళ్లీ పంపడానికి ', 'Resend in ')}0:${s.toString().padLeft(2, '0')}',
+        '${_t('మళ్లీ పంపడానికి ', 'Resend in ')}${s ~/ 60}:${(s % 60).toString().padLeft(2, '0')}',
         style: const TextStyle(fontSize: 12.5, color: AppColors.textMuted),
       );
     }

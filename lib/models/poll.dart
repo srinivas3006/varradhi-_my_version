@@ -20,6 +20,7 @@ class PollOption {
   final int sortOrder;
   final int voteCount;
   final double percentage;
+  final bool hasPercentage;
 
   PollOption({
     required this.id,
@@ -27,6 +28,7 @@ class PollOption {
     this.sortOrder = 0,
     this.voteCount = 0,
     this.percentage = 0.0,
+    this.hasPercentage = true,
   });
 
   factory PollOption.fromJson(Map<String, dynamic> json) {
@@ -36,6 +38,7 @@ class PollOption {
       sortOrder: _toInt(json['sort_order'], 0),
       voteCount: _toInt(json['vote_count'], 0),
       percentage: _toDouble(json['percentage'], 0.0),
+      hasPercentage: json['percentage'] != null,
     );
   }
 }
@@ -53,6 +56,25 @@ class Poll {
   final bool isExpired;
   final DateTime? endsAt;
   final DateTime? createdAt;
+  final String coverageLevel;
+  final String? stateId, districtId, subdistrictId, villageId, regionId;
+  final String? userVote;
+
+  bool get hasVoted =>
+      selectedOption != null || selectedOptionId != null || userVote != null;
+  // The backend expiry flag remains authoritative when the device clock drifts.
+  bool get closed => !isActive || isExpired;
+  String get coverageLabel =>
+      const {
+        'global': 'Global',
+        'state': 'State',
+        'district': 'District',
+        'mandal': 'Mandal',
+        'village': 'Village',
+        'municipality': 'Municipality / Town',
+        'assembly': 'Assembly Constituency',
+      }[coverageLevel] ??
+      'Regional';
 
   Poll({
     required this.id,
@@ -67,13 +89,22 @@ class Poll {
     this.isExpired = false,
     this.endsAt,
     this.createdAt,
+    this.coverageLevel = 'global',
+    this.stateId,
+    this.districtId,
+    this.subdistrictId,
+    this.villageId,
+    this.regionId,
+    this.userVote,
   }) : totalVotes =
             totalVotes ?? votes.fold<int>(0, (int sum, int v) => sum + v);
 
   double percentFor(int index) {
-    if (optionItems.isNotEmpty && index < optionItems.length) {
+    if (optionItems.isNotEmpty &&
+        index < optionItems.length &&
+        optionItems[index].hasPercentage) {
       final p = optionItems[index].percentage;
-      if (p > 0) return p / 100.0;
+      return p / 100.0;
     }
     if (totalVotes == 0) return 0.0;
     if (index >= votes.length) return 0.0;
@@ -89,10 +120,19 @@ class Poll {
     if (rawOptions != null && rawOptions.isNotEmpty) {
       for (var o in rawOptions) {
         if (o is Map<String, dynamic>) {
-          final opt = PollOption.fromJson(o);
+          final percentages = json['percentages'];
+          final id = o['id']?.toString();
+          final legacyKey = id == 'a'
+              ? 'option_a'
+              : id == 'b'
+                  ? 'option_b'
+                  : id;
+          final opt = PollOption.fromJson({
+            ...o,
+            if (o['percentage'] == null && percentages is Map)
+              'percentage': percentages[id] ?? percentages[legacyKey],
+          });
           optionItems.add(opt);
-          options.add(opt.label);
-          votes.add(opt.voteCount);
         }
       }
     } else {
@@ -101,9 +141,15 @@ class Poll {
       final voteA = _toInt(json['vote_a_count'], 0);
       final voteB = _toInt(json['vote_b_count'], 0);
       final percA = _toDouble(
-          json['percentages'] is Map ? json['percentages']['a'] : null, 0.0);
+          json['percentages'] is Map
+              ? (json['percentages']['a'] ?? json['percentages']['option_a'])
+              : null,
+          0.0);
       final percB = _toDouble(
-          json['percentages'] is Map ? json['percentages']['b'] : null, 0.0);
+          json['percentages'] is Map
+              ? (json['percentages']['b'] ?? json['percentages']['option_b'])
+              : null,
+          0.0);
 
       optionItems = [
         PollOption(
@@ -111,18 +157,27 @@ class Poll {
             label: optA,
             sortOrder: 0,
             voteCount: voteA,
-            percentage: percA),
+            percentage: percA,
+            hasPercentage: json['percentages'] is Map &&
+                (json['percentages']['a'] ?? json['percentages']['option_a']) !=
+                    null),
         PollOption(
             id: 'b',
             label: optB,
             sortOrder: 1,
             voteCount: voteB,
-            percentage: percB),
+            percentage: percB,
+            hasPercentage: json['percentages'] is Map &&
+                (json['percentages']['b'] ?? json['percentages']['option_b']) !=
+                    null),
       ];
       options = [optA, optB];
       votes = [voteA, voteB];
     }
 
+    optionItems.sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+    options = optionItems.map((o) => o.label).toList();
+    votes = optionItems.map((o) => o.voteCount).toList();
     int? selectedIdx;
     String? selectedOptId = json['user_vote_option_id']?.toString();
     final userVote = json['user_vote']?.toString().toLowerCase();
@@ -137,6 +192,8 @@ class Poll {
       } else if (userVote == 'b') {
         selectedIdx = 1;
       } else {
+        final match = optionItems.indexWhere((o) => o.id == userVote);
+        if (match >= 0) selectedIdx = match;
         final idx = int.tryParse(userVote);
         if (idx != null && idx >= 0 && idx < options.length) selectedIdx = idx;
       }
@@ -161,6 +218,13 @@ class Poll {
       isExpired: json['is_expired'] == true,
       endsAt: DateParser.tryParse(json['ends_at']),
       createdAt: DateParser.tryParse(json['created_at']),
+      coverageLevel: json['coverage_level']?.toString() ?? 'global',
+      stateId: json['state_id']?.toString(),
+      districtId: json['district_id']?.toString(),
+      subdistrictId: json['subdistrict_id']?.toString(),
+      villageId: json['village_id']?.toString(),
+      regionId: json['region_id']?.toString(),
+      userVote: json['user_vote']?.toString(),
     );
   }
 }

@@ -7,6 +7,7 @@ import 'package:visibility_detector/visibility_detector.dart';
 import '../core/media/video_playback_controller.dart';
 import '../models/news_article.dart';
 import 'analytics_queue.dart';
+import 'app_rating_service.dart';
 
 bool get _inWidgetTest => Platform.environment.containsKey('FLUTTER_TEST');
 
@@ -192,6 +193,7 @@ class ReadingTracker with WidgetsBindingObserver {
     // fits on one screen is "at 100 %" the instant it opens).
     if (_completed || _maxDepth < completionAt || _activeSeconds < 3) return;
     _completed = true;
+    unawaited(AppRatingService.instance.read(story.id));
     unawaited(AnalyticsQueue.instance.trackContent('read_completion', story,
         dwellSeconds: _activeSeconds, scrollDepth: _maxDepth));
   }

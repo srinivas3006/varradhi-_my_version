@@ -1,10 +1,12 @@
 // ignore_for_file: deprecated_member_use
 import 'dart:io';
+import 'spotlight_quote_art.dart';
 import 'package:flutter/material.dart';
 import 'package:screenshot/screenshot.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import '../../theme/app_theme.dart';
+import '../../state/app_state.dart';
 
 /// The daily quote card. Shows the whole quote the admin uploaded — it is
 /// short-form content, and cutting it at two lines hid most of it.
@@ -12,12 +14,16 @@ class DailyGreetingWidget extends StatefulWidget {
   final String imageUrl;
   final String title;
   final String quote;
+  final bool spotlight;
+  final EdgeInsets insets;
 
   const DailyGreetingWidget({
     super.key,
     required this.imageUrl,
     required this.title,
     required this.quote,
+    this.spotlight = false,
+    this.insets = EdgeInsets.zero,
   });
 
   /// The card's heading: the author when the admin named one; "Unknown",
@@ -48,7 +54,41 @@ class _DailyGreetingWidgetState extends State<DailyGreetingWidget> {
   final ScreenshotController _screenshotController = ScreenshotController();
   bool _isSharing = false;
 
+  // An overflowing quote owns vertical drags. A fresh pull at either end
+  // should turn the page, while a drag through the text only scrolls it.
+  double? _edgePull;
+  bool _onQuoteScroll(ScrollNotification event) {
+    if (event.depth != 0 || event.metrics.maxScrollExtent <= 0) return false;
+    if (event is ScrollStartNotification) {
+      _edgePull = event.dragDetails != null && event.metrics.atEdge ? 0 : null;
+    } else if (event is ScrollUpdateNotification ||
+        event is ScrollEndNotification) {
+      _edgePull = null;
+    } else if (event is OverscrollNotification &&
+        event.dragDetails != null &&
+        _edgePull != null) {
+      final pull = _edgePull! + event.overscroll;
+      _edgePull = pull;
+      final pager =
+          context.findAncestorWidgetOfExactType<PageView>()?.controller;
+      if (pull.abs() >= 48 && pager != null && pager.hasClients) {
+        _edgePull = null;
+        final position = pager.position;
+        if (pull > 0 ? position.extentAfter > 0 : position.extentBefore > 0) {
+          pager.animateToPage(pager.page!.round() + (pull > 0 ? 1 : -1),
+              duration: const Duration(milliseconds: 320),
+              curve: Curves.easeOutCubic);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   String get _heading => DailyGreetingWidget.headingFor(widget.title);
+  String get _label => AppState.instance.language == 'Telugu'
+      ? DailyGreetingWidget.headingFor('')
+      : 'Quote of the day';
   String get _quote => DailyGreetingWidget.quoteText(widget.quote);
 
   Future<void> _shareImage() async {
@@ -65,7 +105,8 @@ class _DailyGreetingWidgetState extends State<DailyGreetingWidget> {
       await file.writeAsBytes(imageBytes);
 
       await Share.shareXFiles([XFile(file.path)],
-          text: '$_heading\n$_quote\n\nShared via Vaaradhi App');
+          text:
+              '${widget.spotlight && _heading == DailyGreetingWidget.headingFor('') ? _label : _heading}\n$_quote\n\nShared via Vaaradhi App');
     } catch (e) {
       debugPrint("Error sharing image: $e");
     } finally {
@@ -75,6 +116,20 @@ class _DailyGreetingWidgetState extends State<DailyGreetingWidget> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.spotlight) {
+      return NotificationListener<ScrollNotification>(
+          onNotification: _onQuoteScroll,
+          child: SpotlightQuoteArt(
+            controller: _screenshotController,
+            insets: widget.insets,
+            label: _label,
+            quote: widget.quote.trim(),
+            author: _heading == DailyGreetingWidget.headingFor('')
+                ? null
+                : _heading,
+            onShare: _isSharing ? null : _shareImage,
+          ));
+    }
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final cardColor = isDark
         ? Colors.white.withValues(alpha: 0.05)

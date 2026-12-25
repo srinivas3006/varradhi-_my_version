@@ -9,6 +9,10 @@ import 'package:vaaradhi/core/network/dio_client.dart';
 import 'package:vaaradhi/services/ad_manager.dart';
 import 'package:vaaradhi/state/app_state.dart';
 import 'package:vaaradhi/widgets/ads/ad_viewability_detector.dart';
+import 'package:vaaradhi/widgets/ads/ad_creative_image.dart';
+import 'package:vaaradhi/models/ad_banner.dart';
+import 'ad_experience_test.dart' show offer;
+import '../tools/ad_aspect_fixtures.dart' show cacheAuditArtwork;
 import 'package:vaaradhi/widgets/ads/sponsored_spotlight_ad_card.dart';
 import 'package:vaaradhi/widgets/article_media_carousel.dart';
 import 'package:vaaradhi/core/widgets/flip_page_view.dart';
@@ -22,7 +26,10 @@ class _AdAdapter implements HttpClientAdapter {
     requests.add(options);
     return ResponseBody.fromString(
         jsonEncode({
-          'data': {'recorded': true},
+          'data': {
+            'recorded': true,
+            'destination_url': 'https://fixture.invalid'
+          },
           'meta': {},
           'errors': null
         }),
@@ -40,12 +47,14 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late _AdAdapter adapter;
   late HttpClientAdapter previousAdapter;
+  late AdBanner banner;
   setUp(() {
     previousAdapter = ApiClient.instance.dio.httpClientAdapter;
     adapter = _AdAdapter();
     ApiClient.instance.dio.httpClientAdapter = adapter;
     AppState.instance.deviceId = 'stable-installation';
     AppState.instance.sessionId = 'existing-session';
+    banner = offer('banner', 'feed');
     AdEventQueue.instance.reset();
     AdManager.instance.resetSession();
     VisibilityDetectorController.instance.updateInterval = Duration.zero;
@@ -57,20 +66,21 @@ void main() {
         const Duration(milliseconds: 500);
   });
 
-  Widget exposure({bool active = true, String id = 'a'}) => MaterialApp(
+  Widget exposure({bool active = true}) => MaterialApp(
           home: Scaffold(
         body: AdViewabilityDetector(
-            ad: ad(id),
+            ad: banner,
             active: active,
-            exposureKey: 'slot-$id',
+            exposureKey: banner.exposureId,
             child: SizedBox(
                 width: 200,
                 height: 200,
                 child: GestureDetector(
                   onTap: () => AdManager.instance
-                      .recordClick(ad(id), placementZone: 'feed'),
-                  child: const ColoredBox(
-                      color: Colors.red, child: Center(child: Text('Ad'))),
+                      .recordClick(banner, placementZone: 'feed'),
+                  child: const AdPaintedCreative(
+                      child: ColoredBox(
+                          color: Colors.red, child: Center(child: Text('Ad')))),
                 ))),
       ));
 
@@ -85,7 +95,8 @@ void main() {
       (tester) async {
     await tester.pumpWidget(exposure());
     await tester.pump(const Duration(milliseconds: 900));
-    expect(adapter.requests, isEmpty);
+    expect(adapter.requests.where((r) => r.data['event_type'] == 'viewability'),
+        isEmpty);
     await tester.pump(const Duration(milliseconds: 150));
     await flush(tester);
     expect(
@@ -104,12 +115,13 @@ void main() {
     expect(adapter.requests.length, 2);
     for (final request in adapter.requests) {
       expect(request.headers['X-Device-ID'], 'stable-installation');
-      expect(request.headers['X-Session-ID'], 'existing-session');
+      // A guest must not forward a stale signed-in session.
+      expect(request.headers.containsKey('X-Session-ID'), isFalse);
       expect(request.data['placement_zone'], 'feed');
     }
     await tester.tap(find.text('Ad'));
     await flush(tester);
-    expect(adapter.requests.last.data['event_type'], 'click');
+    expect(adapter.requests.last.path, '/api/v1/ads/click-through/');
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -125,9 +137,12 @@ void main() {
     await tester.pump(const Duration(milliseconds: 600));
     await tester.pumpWidget(exposure());
     await tester.pump(const Duration(milliseconds: 600));
-    expect(adapter.requests, isEmpty);
+    expect(adapter.requests.where((r) => r.data['event_type'] == 'viewability'),
+        isEmpty);
     await tester.pump(const Duration(milliseconds: 450));
     await flush(tester);
+    expect(adapter.requests.where((r) => r.data['event_type'] == 'viewability'),
+        hasLength(1));
     expect(
         adapter.requests
             .where((r) => r.data['event_type'] == 'impression')
@@ -141,12 +156,16 @@ void main() {
     await tester.pump(const Duration(milliseconds: 600));
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     await tester.pump(const Duration(seconds: 3));
-    expect(adapter.requests, isEmpty);
+    expect(adapter.requests.where((r) => r.data['event_type'] == 'viewability'),
+        isEmpty);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pump(const Duration(milliseconds: 600));
-    expect(adapter.requests, isEmpty);
+    expect(adapter.requests.where((r) => r.data['event_type'] == 'viewability'),
+        isEmpty);
     await tester.pump(const Duration(milliseconds: 500));
     await flush(tester);
+    expect(adapter.requests.where((r) => r.data['event_type'] == 'viewability'),
+        hasLength(1));
     expect(
         adapter.requests
             .where((r) => r.data['event_type'] == 'impression')
@@ -189,7 +208,8 @@ void main() {
     await tester.pumpWidget(MaterialApp(
         home: Material(
             child: SponsoredSpotlightAdCard(
-      ad: ad('zero', type: 'full_screen'),
+      ad: offer('full_screen', 'feed')
+          .copyWith(imageUrl: await cacheAuditArtwork('zero', 360, 800)),
       durationSeconds: 0,
       onClose: () => closed++,
       exposureKey: 'zero',
@@ -202,10 +222,12 @@ void main() {
   testWidgets('timed fullscreen only counts active foreground seconds',
       (tester) async {
     var closed = 0;
+    final timedOffer = offer('full_screen', 'feed')
+        .copyWith(imageUrl: await cacheAuditArtwork('timed', 360, 800));
     Widget timed(bool active) => MaterialApp(
             home: Material(
                 child: SponsoredSpotlightAdCard(
-          ad: ad('timed', type: 'full_screen', duration: 2),
+          ad: timedOffer,
           durationSeconds: 2,
           active: active,
           onClose: () => closed++,

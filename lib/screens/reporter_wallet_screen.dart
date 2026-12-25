@@ -1,3 +1,4 @@
+import '../features/growth/growth_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/redeem_request.dart';
@@ -26,6 +27,14 @@ class _ReporterWalletScreenState extends State<ReporterWalletScreen> {
   List<RewardPayout> _payouts = [];
   bool _loading = false;
   bool _failed = false;
+  bool _historyFailed = false;
+  final _epoch = AppState.instance.accountEpoch;
+  bool get _current =>
+      mounted &&
+      AppState.instance.isLoggedIn &&
+      _epoch == AppState.instance.accountEpoch;
+  // Keep this guard if the wallet is closed and reopened in the same session.
+  static int? _uncertainEpoch;
   bool _openingPayout = false;
   bool _loadingMore = false;
   String? _txNext;
@@ -44,7 +53,7 @@ class _ReporterWalletScreenState extends State<ReporterWalletScreen> {
   }
 
   Future<void> _loadWallet() async {
-    if (_loading || !AppState.instance.isLoggedIn) return;
+    if (_loading || !_current) return;
     setState(() {
       _loading = true;
       _failed = false;
@@ -56,21 +65,35 @@ class _ReporterWalletScreenState extends State<ReporterWalletScreen> {
       final api = ApiService.instance;
       final wallet = api.getRewardWallet();
       final txPage = api.getRewardTransactionsPage().catchError((_) => empty);
-      final payoutPage = api.getRewardPayoutsPage().catchError((_) => empty);
+      var historyFailed = false;
+      final payoutPage = api.getRewardPayoutsPage().catchError((_) {
+        historyFailed = true;
+        return empty;
+      });
       final w = await wallet;
       final tx = await txPage;
       final po = await payoutPage;
-      if (!mounted) return;
+      if (!_current) return;
+      final balance = RewardWallet.fromJson(w);
+      final payouts = _parsePayouts(po.items);
       setState(() {
-        _wallet = RewardWallet.fromJson(w);
+        _wallet = balance;
+        _historyFailed = historyFailed;
+        if (_uncertainEpoch == _epoch) {
+          _tab = _Tab.withdrawals;
+          if (!historyFailed) _uncertainEpoch = null;
+        }
         _transactions = _parseTx(tx.items);
         _txNext = tx.next;
-        _payouts = _parsePayouts(po.items);
+        _payouts = payouts;
         _payoutNext = po.next;
       });
     } catch (_) {
       if (!mounted) return;
-      setState(() => _failed = true);
+      setState(() {
+        _wallet = null;
+        _failed = true;
+      });
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: const Text(
             'వివరాలు లోడ్ కాలేదు. ఇంటర్నెట్ చూసి మళ్లీ ప్రయత్నించండి.'),
@@ -127,14 +150,42 @@ class _ReporterWalletScreenState extends State<ReporterWalletScreen> {
     }
   }
 
+  bool _checkingPayout = false;
+  Future<void> _checkPayout(String id) async {
+    if (_checkingPayout || id.isEmpty) return;
+    _checkingPayout = true;
+    final epoch = AppState.instance.accountEpoch;
+    try {
+      final data = await ApiService.instance.getRewardPayoutDetails(id);
+      if (!mounted ||
+          epoch != AppState.instance.accountEpoch ||
+          data['id'] != id) {
+        return;
+      }
+      final updated = RewardPayout.fromJson(data);
+      setState(() =>
+          _payouts = [for (final p in _payouts) p.id == id ? updated : p]);
+      await _loadWallet();
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Unable to refresh this withdrawal.')));
+      }
+    } finally {
+      _checkingPayout = false;
+    }
+  }
+
   Future<void> _openPayout() async {
-    if (_openingPayout) return;
+    if (_openingPayout || !_current) return;
     _openingPayout = true;
     try {
       if (!await ensureAuth(context) || !mounted) return;
+      final needsReview = _uncertainEpoch == _epoch;
       await _loadWallet();
+      if (!_current || needsReview) return;
       final wallet = _wallet;
-      if (!mounted || wallet == null) return;
+      if (!mounted || wallet == null || _failed || _loading) return;
       if (wallet.availableCoins < wallet.minimumWithdrawalCoins) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           behavior: SnackBarBehavior.floating,
@@ -144,7 +195,7 @@ class _ReporterWalletScreenState extends State<ReporterWalletScreen> {
         ));
         return;
       }
-      final submitted = await Navigator.push<bool>(
+      final submitted = await Navigator.push<PayoutResult>(
         context,
         MaterialPageRoute(
           builder: (_) => RedeemRequestScreen(
@@ -154,7 +205,8 @@ class _ReporterWalletScreenState extends State<ReporterWalletScreen> {
           ),
         ),
       );
-      if (mounted && submitted == true) {
+      if (submitted == PayoutResult.uncertain) _uncertainEpoch = _epoch;
+      if (_current && submitted != null) {
         setState(() => _tab = _Tab.withdrawals);
         await _loadWallet();
       }
@@ -206,15 +258,17 @@ class _ReporterWalletScreenState extends State<ReporterWalletScreen> {
       };
 
   /// What a ledger line was for, in plain words.
-  String _txLabel(RewardTransaction t) => switch (t.kind) {
-        RewardTxKind.earn => 'వార్త ఆమోదం – రివార్డ్',
-        RewardTxKind.hold => 'విత్‌డ్రా అభ్యర్థన – హోల్డ్',
-        RewardTxKind.release => 'విత్‌డ్రా రద్దు – తిరిగి జమ',
-        RewardTxKind.paid => 'విత్‌డ్రా చెల్లించబడింది',
-        RewardTxKind.adminCredit => 'అడ్మిన్ జమ',
-        RewardTxKind.adminDebit => 'అడ్మిన్ కోత',
-        RewardTxKind.other => 'కాయిన్ మార్పు',
-      };
+  String _txLabel(RewardTransaction t) => t.isGrowthBonus
+      ? 'Reporter Growth Bonus'
+      : switch (t.kind) {
+          RewardTxKind.earn => 'వార్త ఆమోదం – రివార్డ్',
+          RewardTxKind.hold => 'విత్‌డ్రా అభ్యర్థన – హోల్డ్',
+          RewardTxKind.release => 'విత్‌డ్రా రద్దు – తిరిగి జమ',
+          RewardTxKind.paid => 'విత్‌డ్రా చెల్లించబడింది',
+          RewardTxKind.adminCredit => 'అడ్మిన్ జమ',
+          RewardTxKind.adminDebit => 'అడ్మిన్ కోత',
+          RewardTxKind.other => 'కాయిన్ మార్పు',
+        };
 
   /// The sign, colour and icon of a ledger line.
   ({String sign, Color color, IconData icon}) _txStyle(RewardTransaction t) {
@@ -265,13 +319,10 @@ class _ReporterWalletScreenState extends State<ReporterWalletScreen> {
     final muted = isDark ? Colors.white60 : const Color(0xFF6B7280);
     final line = isDark ? const Color(0xFF2C2C2C) : const Color(0xFFEDEDF0);
 
-    final w = _wallet;
-    final coinValue = w?.coinValueRupees ?? 1.0;
-    final available = w?.availableCoins ?? 0;
-    final minimum = w?.minimumWithdrawalCoins ?? AppState.tokensNeededToRedeem;
-    final progress = minimum > 0 ? (available / minimum).clamp(0.0, 1.0) : 1.0;
-    final canRedeem = w != null && available >= minimum;
-
+    final w = _current ? _wallet : null;
+    final coinValue = w?.coinValueRupees;
+    final available = w?.availableCoins;
+    final minimum = w?.minimumWithdrawalCoins;
     return Scaffold(
       backgroundColor: bg,
       appBar: AppBar(
@@ -288,23 +339,27 @@ class _ReporterWalletScreenState extends State<ReporterWalletScreen> {
           physics: const AlwaysScrollableScrollPhysics(),
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
           children: [
-            if (w == null && _loading)
+            if (w == null && !_failed && _current)
               const Padding(
                 padding: EdgeInsets.symmetric(vertical: 80),
                 child: Center(child: CircularProgressIndicator(color: _red)),
               )
-            else if (w == null && _failed)
+            else if (w == null ||
+                coinValue == null ||
+                available == null ||
+                minimum == null)
               _ErrorPanel(onRetry: _loadWallet, muted: muted)
             else ...[
               _balanceCard(
                   available,
-                  w?.availableValueRupees ?? available * coinValue,
+                  w.availableValueRupees,
                   coinValue,
                   minimum,
-                  progress,
-                  canRedeem),
+                  (available / minimum).clamp(0.0, 1.0),
+                  available >= minimum),
               const SizedBox(height: 14),
               _statsGrid(w, coinValue, card, ink, muted, line),
+              GrowthEntry(key: ObjectKey(w), progress: true),
               const SizedBox(height: 22),
               _tabs(card, ink, muted, line),
               const SizedBox(height: 12),
@@ -354,7 +409,10 @@ class _ReporterWalletScreenState extends State<ReporterWalletScreen> {
           Row(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
-              Text(rupees(value),
+              Text(
+                  _wallet?.recordedAvailable == null
+                      ? rupees(value)
+                      : '\u20b9${_wallet!.recordedAvailable}',
                   key: const Key('wallet_available_rupees'),
                   style: const TextStyle(
                       fontSize: 36,
@@ -406,7 +464,7 @@ class _ReporterWalletScreenState extends State<ReporterWalletScreen> {
               key: const Key('wallet_withdraw'),
               // Disabled below the minimum (the line above says how many
               // more coins are needed).
-              onPressed: canRedeem
+              onPressed: canRedeem && !_loading && _uncertainEpoch != _epoch
                   ? () {
                       HapticFeedback.lightImpact();
                       _openPayout();
@@ -579,6 +637,13 @@ class _ReporterWalletScreenState extends State<ReporterWalletScreen> {
                             fontWeight: FontWeight.w800,
                             fontSize: 14.5,
                             color: ink)),
+                    if (t.isGrowthBonus && t.growthMonth != null)
+                      Text(
+                          [
+                            t.growthMonth!,
+                            if (t.growthPercent != null) '${t.growthPercent}%'
+                          ].join('  /  '),
+                          style: TextStyle(fontSize: 12, color: muted)),
                     if (t.title != null) ...[
                       const SizedBox(height: 2),
                       Text(t.title!,
@@ -607,7 +672,10 @@ class _ReporterWalletScreenState extends State<ReporterWalletScreen> {
                         fontWeight: FontWeight.w900, color: _txStyle(t).color),
                   ),
                   const SizedBox(height: 2),
-                  Text(rupees(t.amountFor(coinValue)),
+                  Text(
+                      t.isGrowthBonus && t.recordedValue != null
+                          ? '\u20b9${t.recordedValue}'
+                          : rupees(t.amountFor(coinValue)),
                       style: TextStyle(fontSize: 12.5, color: muted)),
                 ],
               ),
@@ -619,6 +687,9 @@ class _ReporterWalletScreenState extends State<ReporterWalletScreen> {
 
   List<Widget> _withdrawals(
       double coinValue, Color card, Color ink, Color muted, Color line) {
+    if (_historyFailed) {
+      return [_ErrorPanel(onRetry: _loadWallet, muted: muted)];
+    }
     if (_payouts.isEmpty) {
       return [
         _Empty(
@@ -686,6 +757,10 @@ class _ReporterWalletScreenState extends State<ReporterWalletScreen> {
                     date(p.rejectedAt!),
                     ink,
                     muted),
+              TextButton.icon(
+                  onPressed: () => _checkPayout(p.id),
+                  icon: const Icon(Icons.refresh, size: 18),
+                  label: const Text('Refresh status')),
               if (p.parsedStatus == RedeemStatus.requested ||
                   p.parsedStatus == RedeemStatus.processing)
                 _kv(

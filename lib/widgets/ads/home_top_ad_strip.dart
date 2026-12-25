@@ -1,18 +1,17 @@
-import 'package:cached_network_image/cached_network_image.dart';
+import 'ad_presentation.dart';
 import 'package:flutter/material.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/ads/ad_placement.dart';
+import '../../core/ads/ad_host_capabilities.dart';
 import '../../core/ads/ad_type_resolver.dart';
 import '../../models/ad_banner.dart';
 import '../../services/ad_manager.dart';
-import 'ad_badge.dart';
 import 'ad_viewability_detector.dart';
 import 'breaking_strip_ad_widget.dart';
 
 /// The `home_top` ad: one thin strip above the Home news list, in the space
 /// the breaking strip uses. A breaking_strip creative uses its own widget; a
-/// banner is cropped into the same 48dp strip. The close button hides it
+/// banner uses its decoded source ratio at the available width. The close button hides it
 /// for this Home load and sends a `dismiss` event.
 class HomeTopAdStrip extends StatelessWidget {
   const HomeTopAdStrip({super.key, required this.ad, required this.onClose});
@@ -29,6 +28,7 @@ class HomeTopAdStrip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (!AdHostCapabilities.homeTop.accepts(ad)) return const SizedBox.shrink();
     final strip = AdTypeResolver.resolve(ad) == AdPresentationType.breakingStrip
         ? BreakingStripAdWidget(
             ad: ad,
@@ -36,35 +36,37 @@ class HomeTopAdStrip extends StatelessWidget {
             exposureKey: 'home_top_${ad.id}',
           )
         : _BannerStrip(ad: ad);
-    return SizedBox(
-      key: const Key('home_top_ad'),
-      height: height,
-      child: Stack(
-        children: [
-          Positioned.fill(child: strip),
-          Positioned(
-            right: 0,
-            top: 0,
-            bottom: 0,
-            child: IconButton(
-              key: const Key('home_top_ad_close'),
-              tooltip: MaterialLocalizations.of(context).closeButtonTooltip,
-              visualDensity: VisualDensity.compact,
-              onPressed: _close,
-              icon: Container(
-                padding: const EdgeInsets.all(3),
-                decoration: const BoxDecoration(
-                  color: Colors.black45,
-                  shape: BoxShape.circle,
+    return ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 48),
+        child: SizedBox(
+          key: const Key('home_top_ad'),
+          child: Stack(
+            children: [
+              strip,
+              Positioned(
+                right: 0,
+                top: 0,
+                bottom: 0,
+                child: IconButton(
+                  key: const Key('home_top_ad_close'),
+                  tooltip: MaterialLocalizations.of(context).closeButtonTooltip,
+                  constraints:
+                      const BoxConstraints(minWidth: 48, minHeight: 48),
+                  onPressed: _close,
+                  icon: Container(
+                    padding: const EdgeInsets.all(3),
+                    decoration: const BoxDecoration(
+                      color: Colors.black45,
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Icon(Icons.close_rounded,
+                        size: 14, color: Colors.white),
+                  ),
                 ),
-                child: const Icon(Icons.close_rounded,
-                    size: 14, color: Colors.white),
               ),
-            ),
+            ],
           ),
-        ],
-      ),
-    );
+        ));
   }
 }
 
@@ -73,15 +75,10 @@ class _BannerStrip extends StatelessWidget {
 
   final AdBanner ad;
 
-  bool get _clickable => ad.destinationUrl.trim().isNotEmpty;
+  bool get _clickable => ad.hasDestination;
 
   Future<void> _open() async {
-    // Click first, then the destination.
-    AdManager.instance.recordClick(ad, placementZone: AdPlacement.homeTop);
-    final uri = Uri.tryParse(ad.destinationUrl.trim());
-    if (uri != null && await canLaunchUrl(uri)) {
-      await launchUrl(uri, mode: LaunchMode.externalApplication);
-    }
+    await AdManager.instance.openAd(ad, placementZone: AdPlacement.homeTop);
   }
 
   @override
@@ -94,18 +91,7 @@ class _BannerStrip extends StatelessWidget {
         color: const Color(0xFFF0F0F0),
         child: InkWell(
           onTap: _clickable ? _open : null,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              if (ad.imageUrl.isNotEmpty)
-                CachedNetworkImage(
-                  imageUrl: ad.imageUrl,
-                  fit: BoxFit.cover,
-                  errorWidget: (_, __, ___) => const SizedBox.shrink(),
-                ),
-              const Positioned(left: 6, top: 6, child: AdBadge()),
-            ],
-          ),
+          child: AdArtwork(imageUrl: ad.imageUrl, ratio: 4, closeOnRight: true),
         ),
       ),
     );

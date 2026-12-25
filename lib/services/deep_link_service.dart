@@ -7,6 +7,8 @@ import '../core/navigation/notification_deep_link_resolver.dart';
 import '../core/navigation/notification_navigation_gate.dart';
 import '../models/notification_target.dart';
 import 'notification_service.dart';
+import '../features/growth/growth_api.dart';
+import '../features/growth/referral.dart';
 
 class DeepLinkService {
   DeepLinkService._();
@@ -47,7 +49,13 @@ class DeepLinkService {
 
   @visibleForTesting
   Future<void> handleUri(String? rawUri) async {
-    final target = NotificationDeepLinkResolver.resolveFromUri(rawUri);
+    final uri = Uri.tryParse(rawUri ?? '');
+    final story = publicStory(uri);
+    final tracked = story != null && validId(uri?.queryParameters['ref']);
+    if (story != null) Referral.instance.noteIncomingStory();
+    final target = tracked
+        ? NotificationTarget.ugc(submissionId: story, action: 'growth')
+        : NotificationDeepLinkResolver.resolveFromUri(rawUri);
     if (target.type == NotificationTargetType.unknown) {
       // A real link opened the app but names nothing we can show: say so
       // instead of silently staying on Home. No link at all → nothing.

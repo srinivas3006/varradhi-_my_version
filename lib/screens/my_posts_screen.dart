@@ -1,3 +1,5 @@
+import '../features/growth/growth_screen.dart';
+import '../features/growth/growth_api.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -19,6 +21,8 @@ class _MyPostsScreenState extends State<MyPostsScreen> {
   String _selectedFilter =
       'all'; // 'all', 'pending', 'approved', 'published', 'rejected'
   bool _isLoading = true;
+  bool _activeGrowth = false;
+  int? _postsEpoch;
   List<ReporterPost> _posts = [];
 
   /// Cursor for the next page (from `meta.next`); null when all are loaded.
@@ -37,6 +41,13 @@ class _MyPostsScreenState extends State<MyPostsScreen> {
 
   Future<void> _fetchSubmissions() async {
     final generation = ++_generation;
+    final api = GrowthApi();
+    _activeGrowth = false;
+    unawaited(api.available().then((enabled) {
+      if (mounted && api.current && generation == _generation) {
+        setState(() => _activeGrowth = enabled);
+      }
+    }));
     setState(() {
       _isLoading = true;
       _loadingMore = false;
@@ -48,6 +59,7 @@ class _MyPostsScreenState extends State<MyPostsScreen> {
       );
       if (mounted && generation == _generation) {
         setState(() {
+          _postsEpoch = api.epoch;
           _posts = page.posts;
           _nextCursor = page.nextCursor;
           _isLoading = false;
@@ -495,6 +507,19 @@ class _MyPostsScreenState extends State<MyPostsScreen> {
                                                     ),
                                                   ),
                                                 ),
+                                                if (post.status ==
+                                                        PostStatus.approved ||
+                                                    post.status ==
+                                                        PostStatus.published)
+                                                  StoryActions(
+                                                      key: ValueKey(post.id),
+                                                      id: post.id,
+                                                      title: post.caption,
+                                                      earn: _activeGrowth &&
+                                                          _posts.isNotEmpty &&
+                                                          _postsEpoch ==
+                                                              AppState.instance
+                                                                  .accountEpoch),
                                                 if (post.status ==
                                                         PostStatus.rejected &&
                                                     post.rejectionReason !=

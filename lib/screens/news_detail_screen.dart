@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import '../widgets/news_action_button.dart';
+import '../widgets/clickable_news_text.dart';
+import '../features/growth/reader_bar.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../models/news_article.dart';
@@ -12,7 +14,6 @@ import '../utils/share_service.dart';
 import '../services/tts_service.dart';
 import '../repositories/news_article_repository.dart';
 import '../services/ad_manager.dart';
-import '../widgets/ads/banner_ad_slot.dart';
 import '../widgets/ads/interstitial_ad_overlay.dart';
 import '../widgets/ads/zone_ad_slot.dart';
 import '../core/ads/ad_placement.dart';
@@ -41,6 +42,7 @@ class _NewsDetailScreenState extends State<NewsDetailScreen> {
   bool _isLoadingDetail = false;
   String? _detailError;
 
+  bool _loadedUgc = false;
   bool get _isUgc => article.isUgc;
 
   /// The whole story is already on screen: the body, or for a citizen post
@@ -112,6 +114,11 @@ class _NewsDetailScreenState extends State<NewsDetailScreen> {
       final full = await ApiService.instance.getUgcDetail(id);
       if (!mounted) return;
       setState(() {
+        _loadedUgc = full.id == id &&
+            full.title.trim().isNotEmpty &&
+            (full.body.trim().isNotEmpty ||
+                full.summary.trim().isNotEmpty ||
+                full.imageUrl.isNotEmpty);
         // Keep whatever the detail payload leaves blank from the feed copy.
         article =
             full.title.isEmpty && article.title.isNotEmpty ? article : full;
@@ -331,6 +338,19 @@ class _NewsDetailScreenState extends State<NewsDetailScreen> {
     ShareService.shareNow(article, fallback: widget.article);
   }
 
+  void _prepareShare() {
+    final story = article;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !identical(story, article) ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          story.title.trim().isEmpty) {
+        return;
+      }
+      unawaited(ShareService.prepareShare(story, fallback: widget.article));
+    });
+  }
+
   void _goBack() {
     HapticFeedback.lightImpact();
     // This screen is gone once popped, so the ad is shown from the
@@ -369,7 +389,10 @@ class _NewsDetailScreenState extends State<NewsDetailScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _reading.opened();
     });
-    _fetchFullArticleDetail();
+    _prepareShare();
+    _fetchFullArticleDetail().whenComplete(() {
+      if (mounted && !identical(article, widget.article)) _prepareShare();
+    });
   }
 
   /// Analytics: open, scroll milestones, read completion, reading time.
@@ -416,7 +439,11 @@ class _NewsDetailScreenState extends State<NewsDetailScreen> {
       maxScaleFactor: _clampedTextScale(context),
       child: Scaffold(
         backgroundColor: pageBg,
-        bottomNavigationBar: _buildReactionSection(isDark),
+        bottomNavigationBar: _loadedUgc &&
+                !_isLoadingDetail &&
+                _detailError == null
+            ? ReaderBar(story: article.id, child: _buildReactionSection(isDark))
+            : _buildReactionSection(isDark),
         body: Column(
           children: [
             // Status bar band: the photo starts right below the clock and
@@ -762,21 +789,8 @@ class _NewsDetailScreenState extends State<NewsDetailScreen> {
                 if (article.summary.isNotEmpty)
                   AnimatedBuilder(
                     animation: AppState.instance,
-                    builder: (context, _) => Text(
-                      article.summary,
-                      style: ArticleTypography.body(
-                        fontSize: AppState.instance.readingFontSize > 0
-                            ? (AppState.instance.readingFontSize *
-                                (21.0 / 19.0))
-                            : 21.0,
-                        height: 1.65,
-                        letterSpacing: 0.2,
-                        color: isDark
-                            ? AppColors.readingBodyDark
-                            : const Color(0xFF424242),
-                        fontWeight: FontWeight.w400,
-                      ),
-                    ),
+                    builder: (context, _) =>
+                        _buildArticleBodyText(article.summary, bodyColor),
                   ),
               ],
             ),
@@ -791,9 +805,6 @@ class _NewsDetailScreenState extends State<NewsDetailScreen> {
               bodyColor,
             ),
           ),
-
-        // Every story carries the same ad.
-        const BannerAdSlot(placementZone: 'article'),
       ],
     );
   }
@@ -1072,28 +1083,31 @@ class _NewsDetailScreenState extends State<NewsDetailScreen> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         for (int i = 0; i < paragraphs.length; i++) ...[
+          // Keep the two distinct slots separated by at least one paragraph.
+          if (i == (paragraphs.length - 1).clamp(0, 2))
+            ZoneAdSlot(
+              key: ValueKey('article_${article.id}'),
+              placementZone: 'article',
+              language: article.language,
+              category: article.category,
+              padding: const EdgeInsets.only(bottom: 16),
+              exposureKey: 'article_${article.id}',
+            ),
           Padding(
             padding: const EdgeInsets.only(bottom: 16.0),
-            child: Text(
-              paragraphs[i],
-              textAlign: TextAlign.start,
+            child: ClickableNewsText(
+              TextSpan(text: paragraphs[i]),
               style: paragraphStyle,
             ),
           ),
-          // Mid-article banner ad injection after 2nd paragraph
-          if (i == 1 && paragraphs.length > 2) ...[
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 14.0),
-              child:
-                  BannerAdSlot(placementZone: 'article_detail', maxHeight: 80),
-            ),
-          ],
         ],
         // article_end: one ad right after the story, before what follows
         // (banner, box or native; nothing when the zone has no ad).
         ZoneAdSlot(
           key: ValueKey('article_end_${widget.article.id}'),
           placementZone: AdPlacement.articleEnd,
+          language: article.language,
+          category: article.category,
           padding: const EdgeInsets.only(top: 8.0, bottom: 20.0),
           exposureKey: 'article_end_${widget.article.id}',
         ),

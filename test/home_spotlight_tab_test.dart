@@ -22,14 +22,15 @@ void main() {
       final body = init.substring(0, init.indexOf('\n  }'));
       expect(body, contains('widget.openSpotlightOnStart'));
       expect(body, contains('!hadPendingNotification'));
-      expect(body, contains('_openSpotlight(isLocal: false)'));
+      expect(body, contains('_openSpotlight(isLocal: false, startup: true)'));
     });
 
     test('Spotlight is pushed as a route, so back pops to Home', () {
       final fn = home.substring(home.indexOf('void _openSpotlight('));
       final body = fn.substring(0, fn.indexOf('\n  }'));
       expect(body, contains('AppNavigator.pushSafe'));
-      expect(body, contains('SpotlightScreen(isLocal: isLocal)'));
+      expect(body,
+          contains('SpotlightScreen(isLocal: isLocal, startup: startup)'));
     });
 
     test('the retired Local tab is not wired into Home', () {

@@ -7,6 +7,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 
 import '../services/sharing/share_content_builder.dart';
 import 'sharing/share_sheet.dart';
+import 'poster_cube_transition.dart';
 
 /// One poster page in Spotlight: the creative fills the whole screen, with a
 /// label row on a top scrim and the title plus the single Share action on a
@@ -116,19 +117,25 @@ class _PosterCardState extends State<PosterCard> {
               physics: const ClampingScrollPhysics(),
               itemCount: _images.length,
               onPageChanged: (i) => setState(() => _index = i),
-              itemBuilder: (_, i) => CachedNetworkImage(
-                imageUrl: _images[i],
-                fit: BoxFit.cover,
-                alignment: Alignment.topCenter,
-                width: double.infinity,
-                height: double.infinity,
-                placeholder: (_, __) => const Center(
-                  child: CircularProgressIndicator(
-                      strokeWidth: 2, color: Colors.white70),
-                ),
-                errorWidget: (_, __, ___) => const Center(
-                  child: Icon(Icons.broken_image_rounded,
-                      color: Colors.white38, size: 40),
+              itemBuilder: (_, i) => PosterCubeTransition(
+                controller: _pageController,
+                index: i,
+                child: CachedNetworkImage(
+                  imageUrl: _images[i],
+                  fadeInDuration: Duration.zero,
+                  fadeOutDuration: Duration.zero,
+                  fit: BoxFit.cover,
+                  alignment: Alignment.topCenter,
+                  width: double.infinity,
+                  height: double.infinity,
+                  placeholder: (_, __) => const Center(
+                    child: CircularProgressIndicator(
+                        strokeWidth: 2, color: Colors.white70),
+                  ),
+                  errorWidget: (_, __, ___) => const Center(
+                    child: Icon(Icons.broken_image_rounded,
+                        color: Colors.white38, size: 40),
+                  ),
                 ),
               ),
             ),

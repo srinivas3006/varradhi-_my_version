@@ -58,7 +58,8 @@ class UgcRepository {
     } on AppException {
       rethrow;
     } catch (e) {
-      debugPrint('[UgcRepository] Error fetching UGC feed: ${LogSafe.scrub(e)}');
+      debugPrint(
+          '[UgcRepository] Error fetching UGC feed: ${LogSafe.scrub(e)}');
       throw ApiException('UGC డేటాను లోడ్ చేయడం విఫలమైంది.');
     }
   }
@@ -79,7 +80,8 @@ class UgcRepository {
     } on AppException {
       rethrow;
     } catch (e) {
-      debugPrint('[UgcRepository] Error submitting UGC post: ${LogSafe.scrub(e)}');
+      debugPrint(
+          '[UgcRepository] Error submitting UGC post: ${LogSafe.scrub(e)}');
       throw ApiException(
           'వార్తను సమర్పించడం విఫలమైంది. దయచేసి మళ్ళీ ప్రయత్నించండి.');
     }
@@ -96,17 +98,34 @@ class UgcRepository {
     required String title,
     required DateTime since,
   }) async {
-    final page = await ApiService.instance
-        .getReporterSubmissionsPage(status: 'pending', pageSize: 10);
     final wanted = title.trim();
-    for (final post in page.posts) {
-      if (post.id.isNotEmpty &&
-          post.caption.trim() == wanted &&
-          !post.submittedAt.isBefore(since)) {
-        return post.id;
+    final matches = <String>{};
+    final cursors = <String>{};
+    String? cursor;
+    // Search every status: a submission may already have been moderated.
+    // Bound work and fail closed if the complete result cannot be inspected.
+    for (var i = 0; i < 100; i++) {
+      final page = await ApiService.instance.getReporterSubmissionsPage(
+          pageSize: 20, cursor: cursor, strict: true);
+      for (final post in page.posts) {
+        if (post.id.isNotEmpty &&
+            post.caption.trim() == wanted &&
+            !post.submittedAt.isBefore(since) &&
+            !post.submittedAt.isAfter(since.add(const Duration(minutes: 4)))) {
+          matches.add(post.id);
+        }
       }
+      if (matches.length > 1) {
+        throw StateError(
+            'Multiple possible submissions; manual review needed.');
+      }
+      cursor = page.nextCursor;
+      if (cursor == null || cursor.isEmpty) {
+        return matches.isEmpty ? null : matches.single;
+      }
+      if (!cursors.add(cursor)) break;
     }
-    return null;
+    throw StateError('Could not inspect all submissions.');
   }
 
   /// Uploads a single media file associated with a submission.
@@ -161,7 +180,8 @@ class UgcRepository {
     } on AppException {
       rethrow;
     } catch (e) {
-      debugPrint('[UgcRepository] Error uploading media batch: ${LogSafe.scrub(e)}');
+      debugPrint(
+          '[UgcRepository] Error uploading media batch: ${LogSafe.scrub(e)}');
       throw ApiException(
           'మీడియా ఫైళ్లను అప్‌లోడ్ చేయడం విఫలమైంది. దయచేసి మళ్ళీ ప్రయత్నించండి.');
     }

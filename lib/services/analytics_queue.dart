@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:uuid/uuid.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -17,14 +18,8 @@ import 'dio_client.dart';
 /// Events are written to a small queue on the phone and sent in bulk to
 /// `POST /api/v1/analytics/events/bulk/` (at most 100 per request) without
 /// ever blocking the screen:
-///  * removed only after 202 Accepted — never resent after it;
-///  * 400: that batch is dropped (resending it can never succeed, and kept
-///    it blocked every later event);
-///  * 429: kept, next try after a minute;
-///  * network, 401, 5xx: kept, retried after 5 s, 15 s, 60 s, then when the
-///    app returns to the foreground;
-///  * 403: kept until the app is next opened;
-///  * one flush at a time.
+/// Rejected rows are isolated by their index in the submitted snapshot.
+/// Unindexed client errors are parked separately for inspection.
 class AnalyticsQueue with WidgetsBindingObserver {
   AnalyticsQueue._({Dio? dio}) : _dioOverride = dio;
   static final AnalyticsQueue instance = AnalyticsQueue._();
@@ -35,7 +30,7 @@ class AnalyticsQueue with WidgetsBindingObserver {
   static const defaultEndpoint = '/api/v1/analytics/events/bulk/';
   static const _prefsKey = 'analytics_event_queue_v1';
   static const _maxQueued = 500;
-  static const maxBatch = 100;
+  static const maxBatch = 50;
   static const _flushAt = 20;
 
   /// Sent shortly after an event so it reaches the dashboard soon, while
@@ -63,6 +58,7 @@ class AnalyticsQueue with WidgetsBindingObserver {
     'video_complete',
     // Sent only after the comment API succeeded.
     'comment_created',
+    'comment_published',
     'comment_reply_created',
     'comment_deleted',
     'comment_reported',
@@ -75,6 +71,22 @@ class AnalyticsQueue with WidgetsBindingObserver {
     'feed_refresh',
   };
 
+  static const supportedEventTypes = {
+    ...contentEvents,
+    ...appEvents,
+    'notification_delivered',
+    'notification_opened',
+    'notification_dismissed',
+    'recommendation_impression',
+    'recommendation_click',
+    'recommendation_dwell',
+    'ad_impression',
+    'ad_viewability',
+    'ad_click',
+    'ad_dismiss',
+    'ad_skip',
+    'ad_hide',
+  };
   static const maxDwellSeconds = 86400;
 
   final Dio? _dioOverride;
@@ -115,40 +127,78 @@ class AnalyticsQueue with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _ensureLoaded() async {
-    if (_loaded) return;
-    _loaded = true;
+  static const quarantineKey = 'analytics_quarantine_v1';
+  final _held = <Map<String, dynamic>>[];
+  Future<void>? _loading;
+  DateTime? _resumeAt;
+  static const _ids = Uuid();
+  static final _anonymousSession = _ids.v4();
+
+  Future<void> _ensureLoaded() =>
+      _loaded ? Future.value() : (_loading ??= _load());
+
+  void _hold(Map<String, dynamic> event, String reason) {
+    _held.add({'reason': reason, 'event': event});
+    if (_held.length > _maxQueued) _held.removeAt(0);
+  }
+
+  Future<void> _load() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString(_prefsKey);
-      if (raw == null) return;
-      final list = jsonDecode(raw);
-      if (list is List) {
-        _queue.insertAll(
-            0,
-            list
+      List<Map<String, dynamic>> rows(String key) {
+        try {
+          final data = jsonDecode(prefs.getString(key) ?? '[]');
+          if (data is List) {
+            return data
                 .whereType<Map>()
-                .map((m) => Map<String, dynamic>.from(m))
-                // Events an older app version queued that the backend
-                // rejects would block the queue again.
-                .where(_isValid));
+                .map((e) => Map<String, dynamic>.from(e))
+                .toList();
+          }
+        } catch (_) {}
+        return [];
       }
+
+      _held.addAll(rows(quarantineKey));
+      final seen = {
+        for (final row in _held)
+          if (row['event'] is Map) row['event']['event_id']
+      };
+      for (final event in rows(_prefsKey)) {
+        final reason = _normalize(event);
+        if (!seen.add(event['event_id'])) continue;
+        if (reason != null) {
+          _hold(event, reason);
+        } else {
+          _queue.add(event);
+        }
+      }
+      await _save();
     } catch (_) {
-      // A corrupt queue is not worth crashing for; start fresh.
+    } finally {
+      _loaded = true;
     }
   }
 
-  Future<void> _save() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_prefsKey, jsonEncode(_queue));
-    } catch (_) {}
-  }
+  Future<void> _writes = Future.value();
+  Future<void> _save() => _writes = _writes.then((_) async {
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          if (_held.isNotEmpty) {
+            await prefs.setString(quarantineKey, jsonEncode(_held));
+          }
+          await prefs.setString(_prefsKey, jsonEncode(_queue));
+        } catch (_) {}
+      });
 
   static String get _sessionId {
     final session = AppState.instance.sessionId;
-    if (session != null && session.isNotEmpty) return session;
-    return AppState.instance.deviceId;
+    if (AppState.instance.hasAccess &&
+        session != null &&
+        session.trim().isNotEmpty) {
+      return session.trim();
+    }
+    final device = AppState.instance.deviceId.trim();
+    return device.isEmpty ? _anonymousSession : device;
   }
 
   static final _uuid = RegExp(
@@ -172,14 +222,41 @@ class AnalyticsQueue with WidgetsBindingObserver {
     return const {'te', 'en', 'hi', 'ta'}.contains(language) ? language : null;
   }
 
-  static bool _isValid(Map<String, dynamic> e) {
-    final hasArticle = e['article_id'] != null;
-    final hasSubmission = e['submission_id'] != null;
-    if (appEvents.contains(e['event_type'])) {
-      return !hasArticle && !hasSubmission;
+  static String? _normalize(Map<String, dynamic> e) {
+    for (final key in e.keys.where((k) => k.endsWith('_id')).toList()) {
+      final value = e[key]?.toString().trim() ?? '';
+      if (value.isEmpty ||
+          (!const {'guest_id', 'session_id'}.contains(key) &&
+              !_uuid.hasMatch(value))) {
+        e.remove(key);
+      } else {
+        e[key] = value;
+      }
     }
-    if (!contentEvents.contains(e['event_type'])) return false;
-    return hasArticle != hasSubmission;
+    e['event_id'] ??= _ids.v4();
+    e['event_id'] = (e['event_id'] as String).toLowerCase();
+    e['session_id'] ??= _sessionId;
+    for (final entry in const {
+      'scroll_depth': 100,
+      'dwell_seconds': maxDwellSeconds
+    }.entries) {
+      final n = num.tryParse(e[entry.key].toString());
+      if (n == null || !n.isFinite) {
+        e.remove(entry.key);
+      } else {
+        e[entry.key] = n.clamp(0, entry.value).toInt();
+      }
+    }
+    final type = e['event_type'];
+    if (!supportedEventTypes.contains(type)) return 'unsupported_event_type';
+    final count =
+        [e['article_id'], e['submission_id']].whereType<String>().length;
+    if (count > 1 ||
+        (contentEvents.contains(type) && count != 1) ||
+        (appEvents.contains(type) && count != 0)) {
+      return 'content_reference';
+    }
+    return null;
   }
 
   Map<String, dynamic> _base(String eventType) {
@@ -196,11 +273,14 @@ class AnalyticsQueue with WidgetsBindingObserver {
   Future<void> _enqueue(Map<String, dynamic> event) async {
     // Queued at once (before any await) once the stored queue is loaded.
     if (!_loaded) await _ensureLoaded();
+    if (_normalize(event) != null) return;
     _queue.add(event);
     if (_queue.length > _maxQueued) {
-      _queue.removeRange(0, _queue.length - _maxQueued); // drop oldest
+      // Preserve the submitted snapshot while its response is pending.
+      _queue.removeAt(_flushing ? maxBatch : 0);
     }
     await _save();
+    if (_failures > 0) return;
     if (_queue.length >= _flushAt) {
       unawaited(flush());
     } else {
@@ -244,17 +324,20 @@ class AnalyticsQueue with WidgetsBindingObserver {
   /// `submission_id` (citizen news) or `article_id`, so the dashboard can
   /// tie the open to the story.
   Future<void> notificationOpened(String notificationId,
-      {Map<String, dynamic>? payload, int attempt = 0}) async {
+      {Map<String, dynamic>? payload, String? eventId, int attempt = 0}) async {
+    eventId ??= _ids.v4();
     final id = notificationId.trim();
     if (!_uuid.hasMatch(id)) return; // device-only ids (push_…) are not sent
     final guestId = AppState.instance.deviceId;
     final content = notificationContentId(payload);
     int? status;
+    Response? result;
     try {
       final r = await _dio.post(
         singleEndpoint,
         data: {
           'event_type': 'notification_opened',
+          'event_id': eventId,
           'notification_id': id,
           if (content != null) content.key: content.value,
           if (guestId.isNotEmpty) 'guest_id': guestId,
@@ -263,6 +346,7 @@ class AnalyticsQueue with WidgetsBindingObserver {
         },
         options: Options(validateStatus: (_) => true),
       );
+      result = r;
       status = r.statusCode;
     } catch (_) {
       status = null;
@@ -270,9 +354,9 @@ class AnalyticsQueue with WidgetsBindingObserver {
     final retry = status == null || status >= 500 || status == 429;
     if (retry && attempt < retryDelays.length && timersEnabled) {
       Timer(
-          retryDelays[attempt],
-          () => unawaited(
-              notificationOpened(id, payload: payload, attempt: attempt + 1)));
+          retryAfter(result, retryDelays[attempt]),
+          () => unawaited(notificationOpened(id,
+              eventId: eventId, payload: payload, attempt: attempt + 1)));
     }
   }
 
@@ -308,6 +392,20 @@ class AnalyticsQueue with WidgetsBindingObserver {
   @visibleForTesting
   bool timersEnabled = !Platform.environment.containsKey('FLUTTER_TEST');
 
+  static Duration retryAfter(Response? response, Duration fallback) {
+    final values = response?.headers['retry-after'];
+    final value = values == null || values.isEmpty ? null : values.first;
+    if (value == null) return fallback;
+    try {
+      final seconds = int.tryParse(value);
+      final delay = seconds == null
+          ? HttpDate.parse(value).difference(DateTime.now())
+          : Duration(seconds: seconds);
+      if (delay > Duration.zero) return delay;
+    } catch (_) {}
+    return fallback;
+  }
+
   void _schedule(Duration delay) {
     if (!timersEnabled) return;
     if (_timer?.isActive ?? false) return;
@@ -325,43 +423,99 @@ class AnalyticsQueue with WidgetsBindingObserver {
   Future<void> _flush() async {
     await _ensureLoaded();
     if (_flushing || _queue.isEmpty) return;
+    final wait = _resumeAt?.difference(DateTime.now());
+    if (wait != null && wait > Duration.zero) {
+      _schedule(wait);
+      return;
+    }
     _flushing = true;
     _timer?.cancel();
     try {
+      var limit = maxBatch;
       while (_queue.isNotEmpty) {
-        final batch = _queue.take(maxBatch).toList();
-        int? status;
+        final batch = _queue.take(limit).toList();
+        limit = maxBatch;
+        Response? response;
         try {
-          final response = await _dio.post(
-            endpoint,
-            data: {'events': batch},
-            options: Options(validateStatus: (_) => true),
-          );
-          status = response.statusCode;
-        } catch (e) {
-          status = null; // offline / timeout
-        }
-
+          response = await _dio
+              .post(endpoint, data: {'allow_partial': true, 'events': batch});
+        } on DioException catch (e) {
+          response = e.response;
+        } catch (_) {}
+        final status = response?.statusCode;
+        final body = response?.data;
+        final errors = body is Map ? body['errors'] : null;
+        final details = errors is Map ? errors['details'] : null;
+        final data = body is Map ? body['data'] : null;
+        final count = data is Map ? data['accepted_count'] : null;
         if (status == 202 || status == 200 || status == 201) {
-          // Accepted: these are never sent again.
-          _queue.removeRange(0, batch.length);
+          final rejected = data is Map ? data['rejected_count'] : null;
+          final raw = data is Map ? data['invalid_indexes'] : null;
+          final partial = data is Map && data['status'] == 'partially_accepted';
+          if (partial ||
+              (rejected != null && rejected != 0) ||
+              (raw is List && raw.isNotEmpty) ||
+              (count != null && count != batch.length)) {
+            final indexes = raw is List
+                ? raw
+                    .whereType<int>()
+                    .where((i) => i >= 0 && i < batch.length)
+                    .toSet()
+                : <int>{};
+            final consistent = raw is List &&
+                indexes.isNotEmpty &&
+                indexes.length == raw.length &&
+                (rejected == null || rejected == indexes.length) &&
+                count == batch.length - indexes.length;
+            // Ambiguous receipts may have committed rows. Never replay them.
+            if (consistent) {
+              for (final index in indexes) {
+                _hold(batch[index], 'invalid_row');
+              }
+            } else {
+              for (final event in batch) {
+                _hold(event, 'ambiguous_receipt');
+              }
+            }
+          }
+          _queue.removeWhere(batch.toSet().contains);
           _failures = 0;
           await _save();
           continue;
         }
         if (status == 400 || status == 413 || status == 422) {
-          // This batch can never succeed; drop it so the rest can go.
-          debugPrint('[Analytics] batch rejected ($status), dropped');
-          _queue.removeRange(0, batch.length);
+          final raw = details is Map &&
+                  details['error_code'] == 'INVALID_ANALYTICS_BATCH'
+              ? details['invalid_indexes']
+              : null;
+          final indexes = raw is List
+              ? raw
+                  .whereType<int>()
+                  .where((i) => i >= 0 && i < batch.length)
+                  .toSet()
+              : <int>{};
+          final rejected =
+              indexes.isEmpty ? batch : [for (final i in indexes) batch[i]];
+          if (rejected.length < batch.length) {
+            limit = batch.length - rejected.length;
+          }
+          for (final event in rejected) {
+            _hold(event,
+                indexes.isEmpty ? 'batch_review_$status' : 'invalid_row');
+          }
+          _queue.removeWhere(rejected.toSet().contains);
           await _save();
           continue;
         }
         if (status == 403) {
+          _failures = retryDelays.length;
           // Not until authorization changes (next app start).
           break;
         }
         if (status == 429) {
-          _schedule(retryDelays.last);
+          final delay = retryAfter(response, retryDelays.last);
+          _resumeAt = DateTime.now().add(delay);
+          _schedule(delay);
           break;
         }
         // Network, 401 (the client refreshes the token), 5xx: back off.
@@ -378,6 +532,8 @@ class AnalyticsQueue with WidgetsBindingObserver {
 
   @visibleForTesting
   void resetForTest() {
+    _held.clear();
+    _resumeAt = null;
     _queue.clear();
     _loaded = true;
     _flushing = false;

@@ -1,30 +1,26 @@
-import 'dart:ui' show ImageFilter;
+import 'ad_creative_image.dart';
+import 'ad_edge_extension.dart';
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 
-/// A full-screen ad creative that fills the phone's screen.
-///
-/// A creative made in (or close to) the phone's own ratio is drawn edge to
-/// edge — BoxFit.cover, trimming at most a sliver. One far from it (a wide
-/// banner on a tall phone) would lose too much to cover, including the call
-/// to action near its edge, so it is shown whole over a blurred, darkened
-/// copy of itself that fills the rest of the screen.
-///
-/// Best result: upload full-screen ads at the phone ratio, 1080 × 2340
-/// (9 : 19.5), with the important parts away from the top and bottom edges.
+/// A full-viewport creative that preserves the complete decoded artwork.
+/// Matching artwork covers the viewport. Mismatches stay contain-fit with
+/// decorative edge extension; text and logos are never cropped or stretched.
 class FullScreenAdImage extends StatefulWidget {
   const FullScreenAdImage({
     super.key,
     required this.imageUrl,
     this.errorBuilder,
+    this.extendEdges = true,
   });
 
   final String imageUrl;
   final WidgetBuilder? errorBuilder;
+  final bool extendEdges;
 
-  /// How far a creative's ratio may be from the screen's and still fill it.
-  static const fillTolerance = 0.20;
+  /// Equality tolerance for ratio measurements, never permission to crop.
+  static const fillTolerance = 0.000001;
 
   /// Whether a creative of [imageRatio] (width / height) fills a screen of
   /// [screenRatio] edge to edge.
@@ -34,16 +30,15 @@ class FullScreenAdImage extends StatefulWidget {
     return diff <= fillTolerance;
   }
 
-  /// Whether a video of [videoRatio] fills a page of [pageRatio]. A
-  /// portrait video always fills a portrait page, as on Reels and Shorts: a
-  /// 9:16 ad on a 9:20 phone loses a little at the sides rather than
-  /// showing bars above and below. A wide video is still shown whole.
+  /// Fill tall portrait screens from one centered video. Limit cropping to
+  /// 12% per edge (9:16 on a 9:21 screen). Keep wider formats fully visible.
   static bool videoFills(double videoRatio, double pageRatio) {
     if (fills(videoRatio, pageRatio)) return true;
     return videoRatio > 0 &&
+        videoRatio < 1 &&
         pageRatio > 0 &&
-        pageRatio < 1 &&
-        videoRatio <= 0.8;
+        pageRatio < videoRatio &&
+        pageRatio / videoRatio >= .76;
   }
 
   @override
@@ -81,6 +76,7 @@ class _FullScreenAdImageState extends State<FullScreenAdImage> {
     final listener = ImageStreamListener((info, _) {
       final w = info.image.width.toDouble();
       final h = info.image.height.toDouble();
+      info.dispose();
       if (mounted && h > 0) setState(() => _ratio = w / h);
     }, onError: (_, __) {
       if (mounted) setState(() => _failed = true);
@@ -118,34 +114,21 @@ class _FullScreenAdImageState extends State<FullScreenAdImage> {
             child: CircularProgressIndicator(color: Colors.white70));
       }
       final fill = FullScreenAdImage.fills(ratio, screenRatio);
-      final image = CachedNetworkImage(
+      final image = AdCreativeImage(
         key: Key(fill ? 'full_screen_ad_fill' : 'full_screen_ad_whole'),
         imageUrl: widget.imageUrl,
         width: double.infinity,
         height: double.infinity,
-        fit: fill ? BoxFit.cover : BoxFit.contain,
+        fit: BoxFit.contain,
         fadeInDuration: Duration.zero,
       );
+      // A listing has loose height constraints. Let its caption follow the
+      // decoded artwork immediately. Tight video viewports still fill their box.
+      if (!widget.extendEdges) {
+        return AspectRatio(aspectRatio: ratio, child: image);
+      }
       if (fill) return image;
-      return Stack(
-        fit: StackFit.expand,
-        children: [
-          // Fills the rest of the screen; cropping this is fine, it is
-          // only backdrop.
-          IgnorePointer(
-            child: ImageFiltered(
-              imageFilter: ImageFilter.blur(sigmaX: 32, sigmaY: 32),
-              child: CachedNetworkImage(
-                imageUrl: widget.imageUrl,
-                fit: BoxFit.cover,
-                color: Colors.black.withValues(alpha: 0.5),
-                colorBlendMode: BlendMode.darken,
-              ),
-            ),
-          ),
-          image,
-        ],
-      );
+      return AdEdgeExtension(imageUrl: widget.imageUrl, child: image);
     });
   }
 }

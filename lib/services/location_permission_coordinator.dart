@@ -89,7 +89,7 @@ class LocationPermissionCoordinator {
       final confirmed =
           await LocationService.showCanonicalConfirmation(context, match);
       if (!context.mounted) return false;
-      if (!confirmed) return chooseLocationManually(context);
+      if (!confirmed) return await chooseLocationManually(context);
 
       await ApiService.instance.applyCanonicalLocation(match);
       return true;

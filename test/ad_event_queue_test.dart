@@ -27,13 +27,13 @@ void main() {
         placementZone: 'feed',
       );
 
-      expect(queue.pendingCount, 1);
+      expect(queue.pendingCount, 0);
     });
 
     test('reset clears all pending queue items', () {
       queue.enqueue(adId: 'ad_1', eventType: 'impression');
       queue.enqueue(adId: 'ad_2', eventType: 'viewability');
-      expect(queue.pendingCount, 2);
+      expect(queue.pendingCount, 0);
 
       queue.reset();
       expect(queue.pendingCount, 0);

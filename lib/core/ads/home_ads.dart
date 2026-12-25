@@ -5,9 +5,8 @@ import '../../models/ad_banner.dart';
 /// The single `GET /api/v1/ads/` response of a Home load.
 ///
 /// NewsFeedTab makes the request once per load and publishes the result
-/// here; every Home placement reads from it — inline feed slots and the
-/// breaking strip (NewsFeedTab) and the bottom sticky banner (HomeScreen) —
-/// so Home never asks for ads twice.
+/// here for inline feed slots and the breaking strip. Home's sticky banner
+/// requests its own fresh, format-specific decision separately.
 class HomeAds {
   HomeAds._();
 
@@ -29,12 +28,8 @@ class HomeAds {
 
   /// The 3D corner ad's pool: 3D ads (picture or video) and video ads,
   /// which play inside the 3D shapes. Video ads keep their feed slots too.
-  static List<AdBanner> corner3d(List<AdBanner> ads) => ads
-      .where((ad) =>
-          (ad.isThreeD &&
-              (ad.imageUrl.isNotEmpty || ad.videoUrl.trim().isNotEmpty)) ||
-          (ad.isVideo && ad.videoUrl.trim().isNotEmpty))
-      .toList();
+  static List<AdBanner> corner3d(List<AdBanner> ads) =>
+      ads.where((ad) => ad.isThreeD && ad.imageUrl.isNotEmpty).toList();
 
   /// Slots between Latest stories: everything not reserved above.
   static List<AdBanner> inline(List<AdBanner> ads) => ads

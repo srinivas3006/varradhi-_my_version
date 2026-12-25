@@ -1,10 +1,9 @@
+import 'ad_creative_image.dart';
 import 'dart:math' as math;
 
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
+import 'package:visibility_detector/visibility_detector.dart';
 
 import '../../models/ad_banner.dart';
 import '../../services/ad_manager.dart';
@@ -105,7 +104,7 @@ class FloatingThreeDAd extends StatefulWidget {
 enum _Face { media, brand, cta }
 
 class _FloatingThreeDAdState extends State<FloatingThreeDAd>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   static const _red = Color(0xFFE0001B);
 
   late final AnimationController _enter = AnimationController(
@@ -121,6 +120,7 @@ class _FloatingThreeDAdState extends State<FloatingThreeDAd>
 
   VideoPlayerController? _video;
   bool _videoReady = false;
+  bool _videoFrame = false;
   bool _imageFailed = false;
 
   static Duration _loopFor(ThreeDAdStyle s) => switch (s) {
@@ -136,7 +136,58 @@ class _FloatingThreeDAdState extends State<FloatingThreeDAd>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _foreground = WidgetsBinding.instance.lifecycleState == null ||
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
     _startVideo();
+  }
+
+  bool _foreground = true;
+  bool _motionAllowed = true;
+  bool _mediaActive = false;
+  bool _visible = false;
+  final Key _videoVisibilityKey = UniqueKey();
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _mediaActive = AdActivityScope.isActive(context) &&
+        TickerMode.valuesOf(context).enabled &&
+        (ModalRoute.of(context)?.isCurrent ?? true);
+    _motionAllowed = !MediaQuery.disableAnimationsOf(context) &&
+        !MediaQuery.accessibleNavigationOf(context) &&
+        TickerMode.valuesOf(context).enabled &&
+        AdActivityScope.isActive(context) &&
+        (ModalRoute.of(context)?.isCurrent ?? true);
+    _syncMotion();
+    _syncVideo();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed;
+    _syncMotion();
+    _syncVideo();
+  }
+
+  void _syncVideo() {
+    final video = _video;
+    if (video == null || !video.value.isInitialized) return;
+    if (_foreground && _mediaActive && _visible && !video.value.isCompleted) {
+      video.play().catchError((_) {});
+    } else {
+      video.pause().catchError((_) {});
+    }
+  }
+
+  void _syncMotion() {
+    if (_motionAllowed && _foreground) {
+      if (!_loop.isAnimating) _loop.repeat();
+      if (!_enter.isCompleted) _enter.forward();
+    } else {
+      _loop.stop();
+      _enter.stop();
+      if (!_motionAllowed) _enter.value = 1;
+    }
   }
 
   Future<void> _startVideo() async {
@@ -148,22 +199,35 @@ class _FloatingThreeDAdState extends State<FloatingThreeDAd>
           videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true));
       _video = c;
       await c.initialize();
+      if (!mounted || _video != c) return;
       await c.setVolume(0);
-      await c.setLooping(true);
+      if (!mounted || _video != c) return;
+      await c.setLooping(false);
       if (!mounted) return;
-      await c.play();
+      c.addListener(_onVideoFrame);
       setState(() => _videoReady = true);
+      _syncVideo();
     } catch (_) {
       // No video: the picture (or the brand panel) stands in.
     }
   }
 
+  void _onVideoFrame() {
+    if (mounted &&
+        !_videoFrame &&
+        (_video?.value.position ?? Duration.zero) > Duration.zero) {
+      setState(() => _videoFrame = true);
+    }
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _enter.dispose();
     _loop.dispose();
     final v = _video;
     if (v != null) {
+      v.removeListener(_onVideoFrame);
       v.pause().catchError((_) {});
       v.dispose().catchError((_) {});
     }
@@ -171,13 +235,8 @@ class _FloatingThreeDAdState extends State<FloatingThreeDAd>
   }
 
   Future<void> _open() async {
-    HapticFeedback.selectionClick();
-    AdManager.instance
-        .recordClick(widget.ad, placementZone: widget.placementZone);
-    final uri = Uri.tryParse(widget.ad.destinationUrl.trim());
-    if (uri != null && uri.hasScheme && await canLaunchUrl(uri)) {
-      await launchUrl(uri, mode: LaunchMode.externalApplication);
-    }
+    await AdManager.instance
+        .openAd(widget.ad, placementZone: widget.placementZone);
   }
 
   void _close() {
@@ -188,7 +247,7 @@ class _FloatingThreeDAdState extends State<FloatingThreeDAd>
 
   // --- Faces ----------------------------------------------------------------
 
-  Widget _picture() => CachedNetworkImage(
+  Widget _picture() => AdCreativeImage(
         imageUrl: widget.ad.imageUrl,
         fit: BoxFit.cover,
         errorWidget: (_, __, ___) {
@@ -204,7 +263,7 @@ class _FloatingThreeDAdState extends State<FloatingThreeDAd>
     final v = _video;
     if (withVideo && v != null && _videoReady && v.value.isInitialized) {
       final size = v.value.size;
-      return FittedBox(
+      final media = FittedBox(
         fit: BoxFit.cover,
         clipBehavior: Clip.hardEdge,
         child: SizedBox(
@@ -213,6 +272,7 @@ class _FloatingThreeDAdState extends State<FloatingThreeDAd>
           child: VideoPlayer(v),
         ),
       );
+      return _videoFrame ? AdPaintedCreative(child: media) : media;
     }
     return _hasImage ? _picture() : _brand();
   }
@@ -488,141 +548,150 @@ class _FloatingThreeDAdState extends State<FloatingThreeDAd>
       return const SizedBox.shrink();
     }
     final box = widget.style.boxSize(widget.size);
-    final still = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    final still = !_motionAllowed || !_foreground;
 
     return AdViewabilityDetector(
       ad: widget.ad,
       placementZone: widget.placementZone,
-      child: SizedBox(
-        key: Key('floating_3d_${widget.style.name}'),
-        width: box.width,
-        height: box.height + 12,
-        child: Stack(
-          clipBehavior: Clip.none,
-          children: [
-            // Motion: fly-in, the shape's own turn, a bob and a shadow.
-            Positioned(
-              left: 0,
-              top: 0,
-              width: box.width,
-              height: box.height,
-              child: IgnorePointer(
-                child: AnimatedBuilder(
-                  animation: Listenable.merge([_enter, _loop]),
-                  builder: (context, _) {
-                    final e = Curves.easeOutBack
-                        .transform(_enter.value.clamp(0.0, 1.0));
-                    final bob =
-                        still ? 0.0 : math.sin(_loop.value * 4 * math.pi) * 3;
-                    final k = 0.4 + 0.6 * e;
-                    return Opacity(
-                      opacity: _enter.value.clamp(0.0, 1.0),
-                      child: Stack(
-                        clipBehavior: Clip.none,
-                        alignment: Alignment.center,
-                        children: [
-                          Positioned(
-                            left: box.width * 0.2,
-                            right: box.width * 0.2,
-                            bottom: -6 - bob / 2,
-                            height: 10,
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(20),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: Colors.black.withValues(alpha: 0.3),
-                                    blurRadius: 14,
-                                  ),
-                                ],
+      child: VisibilityDetector(
+        key: _videoVisibilityKey,
+        onVisibilityChanged: (info) {
+          if (!mounted) return;
+          _visible = info.visibleFraction >= .5;
+          _syncVideo();
+        },
+        child: SizedBox(
+          key: Key('floating_3d_${widget.style.name}'),
+          width: box.width,
+          height: box.height + 12,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              // Motion: fly-in, the shape's own turn, a bob and a shadow.
+              Positioned(
+                left: 0,
+                top: 0,
+                width: box.width,
+                height: box.height,
+                child: IgnorePointer(
+                  child: AnimatedBuilder(
+                    animation: Listenable.merge([_enter, _loop]),
+                    builder: (context, _) {
+                      final e = Curves.easeOutBack
+                          .transform(_enter.value.clamp(0.0, 1.0));
+                      final bob =
+                          still ? 0.0 : math.sin(_loop.value * 4 * math.pi) * 3;
+                      final k = 0.4 + 0.6 * e;
+                      return Opacity(
+                        opacity: _enter.value.clamp(0.0, 1.0),
+                        child: Stack(
+                          clipBehavior: Clip.none,
+                          alignment: Alignment.center,
+                          children: [
+                            Positioned(
+                              left: box.width * 0.2,
+                              right: box.width * 0.2,
+                              bottom: -6 - bob / 2,
+                              height: 10,
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(20),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color:
+                                          Colors.black.withValues(alpha: 0.3),
+                                      blurRadius: 14,
+                                    ),
+                                  ],
+                                ),
                               ),
                             ),
-                          ),
-                          Transform(
-                            alignment: Alignment.center,
-                            transform: Matrix4.identity()
-                              ..setEntry(3, 2, 0.0016)
-                              ..translateByDouble(0.0, bob, 0.0, 1.0)
-                              ..rotateY((1 - e) * 1.2)
-                              ..scaleByDouble(k, k, k, 1.0),
-                            child: Center(child: _shape(_loop.value, still)),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
+                            Transform(
+                              alignment: Alignment.center,
+                              transform: Matrix4.identity()
+                                ..setEntry(3, 2, 0.0016)
+                                ..translateByDouble(0.0, bob, 0.0, 1.0)
+                                ..rotateY((1 - e) * 1.2)
+                                ..scaleByDouble(k, k, k, 1.0),
+                              child: Center(child: _shape(_loop.value, still)),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
                 ),
               ),
-            ),
-            // "Ad" label, outside the 3D motion so it is always readable.
-            Positioned(
-              left: 2,
-              top: 2,
-              child: IgnorePointer(
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.7),
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: const Text(
-                    'Ad',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 10,
-                      fontWeight: FontWeight.w800,
+              // "Ad" label, outside the 3D motion so it is always readable.
+              Positioned(
+                left: 2,
+                top: 2,
+                child: IgnorePointer(
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.7),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: const Text(
+                      'Ad',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w800,
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-            // Touch targets sit outside the 3D transform: hit testing does
-            // not map correctly through a perspective matrix.
-            Positioned(
-              left: 0,
-              top: 0,
-              width: box.width,
-              height: box.height,
-              child: Semantics(
-                button: true,
-                label: 'Sponsored: ${widget.ad.title}',
-                child: GestureDetector(
-                  key: const Key('floating_3d_ad'),
-                  behavior: HitTestBehavior.opaque,
-                  onTap: _open,
+              // Touch targets sit outside the 3D transform: hit testing does
+              // not map correctly through a perspective matrix.
+              Positioned(
+                left: 0,
+                top: 0,
+                width: box.width,
+                height: box.height,
+                child: Semantics(
+                  button: true,
+                  label: 'Sponsored: ${widget.ad.title}',
+                  child: GestureDetector(
+                    key: const Key('floating_3d_ad'),
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _open,
+                  ),
                 ),
               ),
-            ),
-            // Plain gesture, no Material: the corner ad also sits above the
-            // Navigator, where there is no Material or Overlay ancestor.
-            Positioned(
-              right: -6,
-              top: -6,
-              width: 36,
-              height: 36,
-              child: Semantics(
-                button: true,
-                label: 'Close ad',
-                child: GestureDetector(
-                  key: const Key('floating_3d_close'),
-                  behavior: HitTestBehavior.opaque,
-                  onTap: _close,
-                  child: Center(
-                    child: Container(
-                      padding: const EdgeInsets.all(3),
-                      decoration: const BoxDecoration(
-                        color: Colors.black87,
-                        shape: BoxShape.circle,
+              // Plain gesture, no Material: the corner ad also sits above the
+              // Navigator, where there is no Material or Overlay ancestor.
+              Positioned(
+                right: 0,
+                top: 0,
+                width: 48,
+                height: 48,
+                child: Semantics(
+                  button: true,
+                  label: 'Close ad',
+                  child: GestureDetector(
+                    key: const Key('floating_3d_close'),
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _close,
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.all(3),
+                        decoration: const BoxDecoration(
+                          color: Colors.black87,
+                          shape: BoxShape.circle,
+                        ),
+                        child: const Icon(Icons.close_rounded,
+                            size: 14, color: Colors.white),
                       ),
-                      child: const Icon(Icons.close_rounded,
-                          size: 14, color: Colors.white),
                     ),
                   ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

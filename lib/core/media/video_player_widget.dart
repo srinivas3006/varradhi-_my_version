@@ -20,6 +20,7 @@ class VideoPlayerWidget extends StatefulWidget {
   final VideoPlaybackController controller;
   final BoxFit fit;
   final bool showControls;
+  final bool fillViewport;
   final VoidCallback? onRetry;
   final VoidCallback? onFullscreenToggle;
 
@@ -28,6 +29,7 @@ class VideoPlayerWidget extends StatefulWidget {
     required this.controller,
     this.fit = BoxFit.cover,
     this.showControls = false,
+    this.fillViewport = false,
     this.onRetry,
     this.onFullscreenToggle,
   });
@@ -139,7 +141,8 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
       try {
         await launchUrl(uri, mode: LaunchMode.externalApplication);
       } catch (e) {
-        debugPrint('[VideoPlayerWidget] Could not launch external YouTube URL: $e');
+        debugPrint(
+            '[VideoPlayerWidget] Could not launch external YouTube URL: $e');
       }
     }
   }
@@ -268,11 +271,17 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
                               child: GestureDetector(
                                 behavior: HitTestBehavior.opaque,
                                 onHorizontalDragUpdate: (details) {
-                                  final box = context.findRenderObject() as RenderBox?;
+                                  final box =
+                                      context.findRenderObject() as RenderBox?;
                                   if (box != null && box.size.width > 0) {
-                                    final progress = (details.localPosition.dx / box.size.width).clamp(0.0, 1.0);
-                                    final targetMs = (progress * state.duration.inMilliseconds).toInt();
-                                    widget.controller.seek(Duration(milliseconds: targetMs));
+                                    final progress = (details.localPosition.dx /
+                                            box.size.width)
+                                        .clamp(0.0, 1.0);
+                                    final targetMs = (progress *
+                                            state.duration.inMilliseconds)
+                                        .toInt();
+                                    widget.controller
+                                        .seek(Duration(milliseconds: targetMs));
                                   }
                                 },
                                 child: LinearProgressIndicator(
@@ -280,8 +289,9 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
                                           state.duration.inMilliseconds)
                                       .clamp(0.0, 1.0),
                                   backgroundColor: Colors.white24,
-                                  valueColor: const AlwaysStoppedAnimation<Color>(
-                                      Color(0xFFFF0000)),
+                                  valueColor:
+                                      const AlwaysStoppedAnimation<Color>(
+                                          Color(0xFFFF0000)),
                                   minHeight: 4,
                                 ),
                               ),
@@ -391,7 +401,8 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
               if (state.isError)
                 Container(
                   color: Colors.black.withValues(alpha: 0.85),
-                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
                   child: Center(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
@@ -477,8 +488,7 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
 
   Widget _buildActivePlayerSurface(
       BuildContext context, VideoPlaybackState state) {
-    final playerAspect =
-        widget.controller.source.isShort ? 9 / 16 : 16 / 9;
+    final playerAspect = widget.controller.source.isShort ? 9 / 16 : 16 / 9;
 
     if (_useInAppWebPlayer && _webViewController != null) {
       // Clipped: a WebView sizes itself from its content and will paint
@@ -522,19 +532,23 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
       final nativeCtrl =
           (widget.controller as NetworkVideoPlaybackController).rawController;
       if (nativeCtrl != null && nativeCtrl.value.isInitialized) {
-        return Center(
-          child: FittedBox(
-            fit: widget.fit,
-            child: SizedBox(
-              width: nativeCtrl.value.size.width > 0
-                  ? nativeCtrl.value.size.width
-                  : 16,
-              height: nativeCtrl.value.size.height > 0
-                  ? nativeCtrl.value.size.height
-                  : 9,
-              child: VideoPlayer(nativeCtrl),
-            ),
+        final surface = FittedBox(
+          fit: widget.fit,
+          child: SizedBox(
+            width: nativeCtrl.value.size.width > 0
+                ? nativeCtrl.value.size.width
+                : 16,
+            height: nativeCtrl.value.size.height > 0
+                ? nativeCtrl.value.size.height
+                : 9,
+            child: VideoPlayer(nativeCtrl),
           ),
+        );
+        // Center loosens the constraints, so a cover fit can end up with
+        // a source-shaped box. Full-page ads need the actual viewport.
+        final extent = widget.fillViewport ? double.infinity : null;
+        return Center(
+          child: SizedBox(width: extent, height: extent, child: surface),
         );
       }
     }

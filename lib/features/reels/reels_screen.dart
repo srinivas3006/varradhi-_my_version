@@ -3,7 +3,8 @@ import 'package:flutter/services.dart';
 
 import '../../core/ads/ad_insertion.dart';
 import '../../core/ads/ad_placement.dart';
-import '../../core/ads/zone_ads.dart';
+import '../../core/ads/ad_opportunity.dart';
+import '../../core/ads/ad_host_capabilities.dart';
 import '../../models/ad_banner.dart';
 import '../../widgets/ads/video_feed_ad_page.dart';
 import '../../services/sharing/share_content_builder.dart';
@@ -114,41 +115,63 @@ class _ReelsScreenState extends State<ReelsScreen> with WidgetsBindingObserver {
   final PageController _page = PageController();
   bool _appVisible = true;
 
-  /// `video_feed` ads between reels (at least 8 apart) and the page on
-  /// screen — a page is a [Reel] or an [AdBanner].
   List<AdBanner> _ads = const [];
   int _currentPage = 0;
 
-  List<Object> _pagesFor(List<Reel> reels, List<AdBanner> ads) {
-    if (ads.isEmpty) return List<Object>.of(reels);
-    return [
-      for (final item in insertAdsIntoFeed<Reel>(
-        contentItems: reels,
-        eligibleAds: ads,
-        placementZone: AdPlacement.videoFeed,
-        policy: AdFrequencyPolicy.videoFeed,
-        contentKey: (r) => r.id,
-      ))
-        item.isAd ? item.ad! : item.content as Reel,
-    ];
+  VideoFeedLayout _layoutFor(List<Reel> reels, List<AdBanner> ads) {
+    return VideoFeedLayout(insertAdsIntoFeed<Reel>(
+      contentItems: reels,
+      eligibleAds: ads,
+      placementZone: AdPlacement.videoFeed,
+      policy: AdFrequencyPolicy.none,
+      contentKey: (r) => r.id,
+    ));
   }
 
-  /// Used only while the reader is before the first ad position, so the
-  /// reel on screen never shifts.
+  /// Backend-approved offers are bound to their organic boundaries.
+  late final AdOpportunity _opportunities =
+      AdOpportunity(AdHostCapabilities.reels);
+  String? _adFirstId;
   Future<void> _loadAds() async {
-    final ads = await ZoneAds.load(AdPlacement.videoFeed);
-    if (!mounted || ads.isEmpty) return;
-    final firstAd =
-        _pagesFor(_ctrl.reels, ads).indexWhere((p) => p is AdBanner);
-    final firstPossible = AdFrequencyPolicy.videoFeed.minGap;
-    if (_currentPage >= (firstAd < 0 ? firstPossible : firstAd)) return;
-    setState(() => _ads = ads);
+    if (!mounted || _ctrl.reels.isEmpty) return;
+    final first = _ctrl.reels.first.id;
+    if (_adFirstId != first) {
+      _adFirstId = first;
+      _opportunities.reset();
+    }
+    final seen = _layoutFor(_ctrl.reels, _ads)
+        .pages
+        .take(_currentPage + 1)
+        .whereType<Reel>()
+        .length;
+    await _opportunities.probe(seen, _ctrl.reels.length);
+    _offersChanged();
+  }
+
+  void _offersChanged() {
+    if (mounted) setState(() => _ads = _opportunities.offers.values.toList());
+  }
+
+  void _adContentChanged() {
+    if (_ctrl.isLoadingFirst) {
+      _adFirstId = null;
+      _opportunities.reset();
+      _ads = const [];
+      return;
+    }
+    if (_ctrl.reels.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _loadAds();
+      });
+    }
   }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _opportunities.addListener(_offersChanged);
+    _ctrl.addListener(_adContentChanged);
     _ctrl.loadFirstPage();
     _loadAds();
   }
@@ -156,19 +179,24 @@ class _ReelsScreenState extends State<ReelsScreen> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     setState(() => _appVisible = state == AppLifecycleState.resumed);
+    if (_appVisible) _loadAds();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _ctrl.removeListener(_adContentChanged);
     _ctrl.dispose();
     _page.dispose();
+    _opportunities.removeListener(_offersChanged);
+    _opportunities.dispose();
     super.dispose();
   }
 
   void _onPageChanged(int page) {
     setState(() => _currentPage = page);
-    final pages = _pagesFor(_ctrl.reels, _ads);
+    _loadAds();
+    final pages = _layoutFor(_ctrl.reels, _ads).pages;
     if (page >= pages.length || pages[page] is! Reel) return; // an ad page
     final i = _ctrl.reels.indexOf(pages[page] as Reel);
     if (i < 0) return;
@@ -222,7 +250,8 @@ class _ReelsScreenState extends State<ReelsScreen> with WidgetsBindingObserver {
           builder: (context, _) {
             final c = _ctrl;
             final canPlay = onTop && _appVisible;
-            final pages = _pagesFor(c.reels, _ads);
+            final layout = _layoutFor(c.reels, _ads);
+            final pages = layout.pages;
 
             return Stack(
               children: [
@@ -262,16 +291,22 @@ class _ReelsScreenState extends State<ReelsScreen> with WidgetsBindingObserver {
                         );
                       }
                       final r = page as Reel;
-                      return ReelItem(
+                      final active = canPlay &&
+                          (_ads.isEmpty
+                              ? i == c.currentIndex
+                              : i == _currentPage);
+                      return VideoFeedContent(
                         key: ValueKey(r.id),
-                        reel: r,
-                        isActive: canPlay &&
-                            (_ads.isEmpty
-                                ? i == c.currentIndex
-                                : i == _currentPage),
-                        isMuted: c.isMuted,
-                        onToggleMute: c.toggleMute,
-                        onShare: () => _share(r),
+                        active: active,
+                        banner: layout.banners[i],
+                        exposureKey: 'reels_${r.id}',
+                        child: ReelItem(
+                          reel: r,
+                          isActive: active,
+                          isMuted: c.isMuted,
+                          onToggleMute: c.toggleMute,
+                          onShare: () => _share(r),
+                        ),
                       );
                     },
                   ),

@@ -1,3 +1,4 @@
+import '../services/location_confirmation_service.dart';
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import '../models/location_model.dart';
@@ -6,7 +7,6 @@ import '../core/utils/location_detector.dart';
 import '../repositories/location_repository.dart';
 import '../state/app_state.dart';
 import '../services/api_service.dart';
-import '../services/location_service.dart';
 
 class LocationProvider extends ChangeNotifier {
   LocationProvider({
@@ -18,6 +18,14 @@ class LocationProvider extends ChangeNotifier {
   final LocationDetector detector;
 
   Timer? _debounce;
+  bool _disposed = false;
+  int _searchVersion = 0;
+
+  @override
+  void notifyListeners() {
+    if (!_disposed) super.notifyListeners();
+  }
+
   String _query = '';
   List<LocationSearchResult> _results = const [];
   List<LocationNode> _states = const [];
@@ -79,8 +87,7 @@ class LocationProvider extends ChangeNotifier {
     LocationSearchResult? nearest;
     if (result.latitude != null && result.longitude != null) {
       try {
-        nearest = await repository.nearest(
-            result.latitude!, result.longitude!);
+        nearest = await repository.nearest(result.latitude!, result.longitude!);
       } catch (_) {}
     }
 
@@ -131,8 +138,8 @@ class LocationProvider extends ChangeNotifier {
         found.addAll(await repository.search(term, limit: 50));
       } catch (_) {}
     }
-    _detectMatches = withNearestFirst(
-        nearest, rankDetectedMatches(place, found));
+    _detectMatches =
+        withNearestFirst(nearest, rankDetectedMatches(place, found));
 
     if (_detectMatches.isEmpty) {
       _detectFailure = LocationDetectFailure.noPlaceFound;
@@ -281,27 +288,33 @@ class LocationProvider extends ChangeNotifier {
   }
 
   void onQueryChanged(String value) {
+    if (value == _query) return;
+    _searchVersion++;
+    _results = const [];
+    _isSearching = false;
     _query = value;
     _debounce?.cancel();
     if (!isSearchMode) {
-      _results = const [];
       notifyListeners();
       return;
     }
+    _isSearching = true;
     _debounce = Timer(const Duration(milliseconds: 300), _runSearch);
     notifyListeners();
   }
 
   Future<void> _runSearch() async {
-    _isSearching = true;
-    notifyListeners();
+    final version = _searchVersion;
     try {
-      _results = await repository.search(_query, limit: 20);
+      final results = await repository.search(_query.trim(), limit: 20);
+      if (version == _searchVersion) _results = results;
     } catch (_) {
-      _results = const [];
+      if (version == _searchVersion) _results = const [];
     } finally {
-      _isSearching = false;
-      notifyListeners();
+      if (version == _searchVersion) {
+        _isSearching = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -358,53 +371,56 @@ class LocationProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<bool> apply(LocationSearchResult result) async {
+  Future<bool> apply(LocationSearchResult result,
+      {String source = "manual"}) async {
+    if (_isApplying ||
+        _disposed ||
+        result.type == LocationLevel.unknown ||
+        result.id.trim().isEmpty) {
+      return false;
+    }
+    _hasError = false;
+    _error = null;
     _isApplying = true;
     notifyListeners();
     // Keep the API's Telugu name for the chosen place, so it can be shown
     // in Telugu wherever the app names the reader's location.
     LocationTranslations.learn(result.nameEn, result.nameTe);
     try {
-      // Map LocationSearchResult to DeviceLocation to pass to AppState
-      final location = DeviceLocation(
-        latitude: 0,
-        longitude: 0,
-        accuracyMeters: 0,
-        // Picked as a state, district, mandal or village, never as a city.
-        city: '',
-        district: result.district,
-        state: result.state,
-        country: 'India',
-        source: 'manual',
-        subdistrict: result.subdistrict,
-        village: result.type == LocationLevel.village ? result.nameEn : '',
+      final level = result.type;
+      final stamp = DateTime.now().toUtc().toIso8601String();
+      final saved = await ApiService.instance.saveSelectedLocation({
+        '${level.name}_id': result.id.trim(),
+      }, source: source, confirmedAt: stamp);
+      if (saved == null) throw StateError('Location save failed');
+      final profile = saved.profile;
+      String name(LocationLevel field, LocationNode? node, String parent) {
+        if (field.index > level.index) return '';
+        if (node != null && node.nameEn.isNotEmpty) return node.nameEn;
+        return field == level ? result.nameEn : parent;
+      }
+
+      String? id(LocationLevel field, LocationNode? node) {
+        if (field.index > level.index) return null;
+        if (field == level) return result.id.trim();
+        return node == null || node.id.isEmpty ? null : node.id;
+      }
+
+      AppState.instance.setLocation(
+        name(LocationLevel.state, profile.state, result.state),
+        name(LocationLevel.district, profile.district, result.district),
+        subdistrict: name(
+            LocationLevel.subdistrict, profile.subdistrict, result.subdistrict),
+        village: name(LocationLevel.village, profile.village, ''),
+        stateId: id(LocationLevel.state, profile.state),
+        districtId: id(LocationLevel.district, profile.district),
+        subdistrictId: id(LocationLevel.subdistrict, profile.subdistrict),
+        villageId: id(LocationLevel.village, profile.village),
+        guestSyncPending: saved.pending,
+        confirmedSource: source,
+        confirmedAt: stamp,
       );
-
-      AppState.instance.setDeviceLocation(
-        location,
-        stateId: result.type == LocationLevel.state ? result.id : null,
-        districtId: result.type == LocationLevel.district ? result.id : null,
-        subdistrictId:
-            result.type == LocationLevel.subdistrict ? result.id : null,
-        villageId: result.type == LocationLevel.village ? result.id : null,
-      );
-
-      final patchData = <String, dynamic>{};
-      if (result.type == LocationLevel.village) {
-        patchData['village_id'] = result.id;
-      }
-      if (result.type == LocationLevel.subdistrict) {
-        patchData['subdistrict_id'] = result.id;
-      }
-      if (result.type == LocationLevel.district) {
-        patchData['district_id'] = result.id;
-      }
-      if (result.type == LocationLevel.state) patchData['state_id'] = result.id;
-
-      if (patchData.isNotEmpty) {
-        await ApiService.instance.updateLocationProfile(patchData);
-      }
-
+      await LocationConfirmationService.rememberAccountChoice();
       return true;
     } catch (error) {
       _hasError = true;
@@ -418,8 +434,14 @@ class LocationProvider extends ChangeNotifier {
 
   Future<bool> applyNode(LocationNode node, LocationLevel level) {
     // The parents picked on the way down carry their Telugu names too.
-    for (final parent in [_selectedState, _selectedDistrict, _selectedSubdistrict]) {
-      if (parent != null) LocationTranslations.learn(parent.nameEn, parent.nameTe);
+    for (final parent in [
+      _selectedState,
+      _selectedDistrict,
+      _selectedSubdistrict
+    ]) {
+      if (parent != null) {
+        LocationTranslations.learn(parent.nameEn, parent.nameTe);
+      }
     }
     return apply(
       LocationSearchResult(
@@ -438,6 +460,7 @@ class LocationProvider extends ChangeNotifier {
   @override
   void dispose() {
     _debounce?.cancel();
+    _disposed = true;
     super.dispose();
   }
 }

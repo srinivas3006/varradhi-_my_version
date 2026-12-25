@@ -2,15 +2,16 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:firebase_messaging/firebase_messaging.dart';
 import 'services/poll_exposure.dart';
 import 'core/ads/ad_pacer.dart';
 import 'widgets/ads/corner_three_d_ad_overlay.dart';
 import 'core/navigation/app_navigator_observer.dart';
+import 'core/navigation/poll_route_observer.dart';
 import 'screens/account_login_screen.dart';
 import 'screens/splash_screen.dart';
-import 'services/api_service.dart';
 import 'services/deep_link_service.dart';
+import 'features/growth/referral.dart';
+import 'services/app_rating_service.dart';
 import 'services/notification_service.dart';
 import 'state/app_state.dart';
 import 'theme/app_theme.dart';
@@ -94,12 +95,27 @@ void main() async {
   // handover); Firebase itself still initialises after the first frame.
   if (!kIsWeb) {
     try {
-      FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
+      NotificationService.registerBackgroundHandler();
     } catch (e) {
       debugPrint('[main] background handler registration deferred: $e');
     }
   }
 
+  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+    Referral.instance.start();
+    unawaited(AppRatingService.instance.start());
+  }
+  AppState.instance.requestLogin = () {
+    scaffoldMessengerKey.currentState?.showSnackBar(SnackBar(
+      content: const Text('Please sign in again to continue.'),
+      action: SnackBarAction(
+          label: 'Sign in',
+          onPressed: () {
+            navigatorKey.currentState?.pushNamed('/login');
+          }),
+    ));
+  };
+  unawaited(AppState.instance.retryRevocations());
   runApp(const VaaradhiApp());
 
   // Asynchronously initialize heavy background services (Firebase, FCM tokens, deep links, role sync)
@@ -114,12 +130,6 @@ Future<void> _initBackgroundServices() async {
       navigatorKey: navigatorKey,
     );
     await DeepLinkService.instance.init();
-
-    if (AppState.instance.isLoggedIn && AppState.instance.fcmToken != null) {
-      unawaited(ApiService.instance
-          .updateFcmToken(AppState.instance.fcmToken!)
-          .catchError((_) => {}));
-    }
 
     if (AppState.instance.isLoggedIn) {
       unawaited(
@@ -146,7 +156,10 @@ class VaaradhiApp extends StatelessWidget {
           debugShowCheckedModeBanner: false,
           navigatorKey: navigatorKey,
           scaffoldMessengerKey: scaffoldMessengerKey,
-          navigatorObservers: [AppNavigatorObserver.instance],
+          navigatorObservers: [
+            AppNavigatorObserver.instance,
+            pollRouteObserver
+          ],
           theme: AppTheme.light(AppState.instance.language),
           darkTheme: AppTheme.dark(AppState.instance.language),
           themeMode: AppState.instance.themeMode,

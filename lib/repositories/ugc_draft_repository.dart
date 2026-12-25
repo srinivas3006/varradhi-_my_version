@@ -18,6 +18,14 @@ class UgcDraftRepository {
   }
 
   /// Saves or updates the active draft in local storage.
+  /// Awaited before a non-idempotent submit; failure must prevent the POST.
+  Future<void> saveRecoveryDraft(UgcDraft draft) async {
+    final prefs = await _getPrefs();
+    if (!await prefs.setString(_draftKey, jsonEncode(draft.toJson()))) {
+      throw StateError('Could not persist submission recovery state.');
+    }
+  }
+
   Future<void> saveDraft(UgcDraft draft) async {
     try {
       final prefs = await _getPrefs();

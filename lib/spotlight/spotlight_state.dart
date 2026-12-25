@@ -6,6 +6,7 @@ class SpotlightState {
   final bool hasMore;
   final String? nextCursor;
   final bool isLocalNews;
+  final bool isTopStories;
   final bool showOverlays;
   final bool isFetching;
   final String? errorMessage;
@@ -20,6 +21,7 @@ class SpotlightState {
     required this.hasMore,
     this.nextCursor,
     this.isLocalNews = false,
+    this.isTopStories = false,
     this.showOverlays = true,
     this.isFetching = false,
     this.errorMessage,
@@ -51,6 +53,7 @@ class SpotlightState {
     String? nextCursor,
     bool clearCursor = false,
     bool? isLocalNews,
+    bool? isTopStories,
     bool? showOverlays,
     bool? isFetching,
     String? errorMessage,
@@ -66,6 +69,7 @@ class SpotlightState {
       hasMore: hasMore ?? this.hasMore,
       nextCursor: clearCursor ? null : (nextCursor ?? this.nextCursor),
       isLocalNews: isLocalNews ?? this.isLocalNews,
+      isTopStories: isTopStories ?? this.isTopStories,
       showOverlays: showOverlays ?? this.showOverlays,
       isFetching: isFetching ?? this.isFetching,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),

@@ -4,6 +4,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:visibility_detector/visibility_detector.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vaaradhi/core/network/dio_client.dart';
 import 'package:vaaradhi/repositories/ad_repository.dart';
@@ -97,11 +98,48 @@ class _Api implements HttpClientAdapter {
   /// (status, body) for each search request, in order; the last repeats.
   final List<(int, Object)> reply;
   final requests = <RequestOptions>[];
+  final decisions = <RequestOptions>[];
+  final locations = <RequestOptions>[];
+  List<Map<String, dynamic>> places = const [];
 
   @override
   Future<ResponseBody> fetch(
       RequestOptions o, Stream<Uint8List>? _, Future<void>? __) async {
+    if (o.path == '/api/v1/locations/search/') {
+      locations.add(o);
+      return ResponseBody.fromString(jsonEncode({'data': places}), 200,
+          headers: {
+            Headers.contentTypeHeader: [Headers.jsonContentType]
+          });
+    }
     if (o.path != '/api/v1/search/') {
+      if (o.path == '/api/v1/ads/decision/') {
+        decisions.add(o);
+        return ResponseBody.fromString(
+            jsonEncode({
+              'data': {
+                'should_show': ads.isNotEmpty,
+                'ads': [
+                  for (final ad in ads)
+                    {
+                      ...ad,
+                      'tracking': {
+                        'tracking_version': 2,
+                        'exposure_id':
+                            'search-offer-${(o.data as Map)['content_index']}',
+                        'exposure_expires_at': DateTime.now()
+                            .add(const Duration(minutes: 5))
+                            .toIso8601String(),
+                      }
+                    }
+                ],
+              }
+            }),
+            200,
+            headers: {
+              Headers.contentTypeHeader: [Headers.jsonContentType]
+            });
+      }
       final data = o.path == '/api/v1/ads/' ? ads : const [];
       return ResponseBody.fromString(jsonEncode({'data': data}), 200, headers: {
         Headers.contentTypeHeader: [Headers.jsonContentType],
@@ -128,10 +166,133 @@ void main() {
             (_) async => null);
   });
   setUp(() {
+    TestWidgetsFlutterBinding.instance
+        .handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    VisibilityDetectorController.instance.updateInterval = Duration.zero;
     SharedPreferences.setMockInitialValues({});
+    AppState.instance.deviceId = 'search-fixture-installation';
     AppState.instance.language = 'English';
   });
 
+  const place = {
+    'type': 'district',
+    'name_en': 'Suryapet',
+    'name_te': 'సూర్యాపేట',
+    'state': 'Telangana',
+    'district': 'Suryapet'
+  };
+  Map<String, dynamic> localPage(int page, List<String> ids) => {
+        'data': {
+          'result_count': 0,
+          'universal_result_count': ids.length,
+          'results': [],
+          'pagination': {'page': 1, 'total_results': 0, 'has_next': false},
+          'ugc_pagination': {
+            'page': page,
+            'total_results': 41,
+            'has_next': page == 1
+          },
+          'sections': {
+            'ugc': [
+              for (final id in ids)
+                {
+                  'id': id,
+                  'title': 'Reporter story $id',
+                  'description': 'Local report',
+                  'uploader': null,
+                  'media_items': null
+                }
+            ]
+          }
+        }
+      };
+
+  test('structured scope uses only English names down to the selected level',
+      () {
+    final places = SearchPlace.parse([
+      for (final type in ['state', 'district', 'subdistrict', 'village'])
+        {
+          ...place,
+          'type': type,
+          'name_en': const {
+            'state': 'Telangana',
+            'district': 'Suryapet',
+            'subdistrict': 'Mothey',
+            'village': 'Kesaram'
+          }[type],
+          'subdistrict': 'Mothey',
+          'pincode': '508213'
+        }
+    ]);
+    expect(places[0].fields, {'state': 'Telangana'});
+    expect(places[1].label(true), 'సూర్యాపేట');
+    expect(places[1].fields, {'state': 'Telangana', 'district': 'Suryapet'});
+    expect(places[2].fields, {...places[1].fields, 'subdistrict': 'Mothey'});
+    expect(places[3].fields, {...places[2].fields, 'village': 'Kesaram'});
+  });
+  test(
+      'reporter pagination ignores repeated articles and preserves article cursor',
+      () {
+    final first = localPage(1, ['a']);
+    first['data']['results'] = [_article('one', 'Original')];
+    first['data']['pagination'] = {'page': 2, 'has_next': true};
+    final second = localPage(2, ['a', 'b', 'b']);
+    second['data']['results'] = [_article('two', 'Ignore')];
+    final merged = SearchResult.parse(first)
+        .appendPage(SearchResult.parse(second), ugc: true);
+    expect(merged.reporters.map((e) => e.id), ['a', 'b']);
+    expect(merged.reporters.every((e) => e.isUgc), isTrue);
+    expect(merged.articles.single.id, 'one');
+    expect(merged.page, 2);
+    expect(merged.hasNext, isTrue);
+    expect(merged.ugcPage, 2);
+    expect(merged.hasMoreUgc, isFalse);
+    final articles = merged.appendPage(SearchResult.parse(
+        _paged([_article('two', 'New')], page: 3, hasNext: false)));
+    expect(articles.ugcPage, 2);
+    expect(articles.reporters, hasLength(2));
+  });
+  test('locations, related places, and suggested terms suppress empty state',
+      () {
+    for (final k in [
+      'location_suggestions',
+      'related_locations',
+      'suggestions'
+    ]) {
+      final r = SearchResult.parse({
+        'data': {
+          k: [k == 'suggestions' ? 'roads' : place]
+        }
+      });
+      expect(r.showEmpty, isFalse);
+    }
+  });
+  test(
+      'pincode and original Telugu query use GET params and field errors take priority',
+      () async {
+    final api = _Api([
+      (200, _universal()),
+      (
+        400,
+        {
+          'errors': {
+            'message': 'An error occurred.',
+            'details': {
+              'q': ['Invalid term']
+            }
+          }
+        }
+      )
+    ]);
+    ApiClient.instance.dio.httpClientAdapter = api;
+    await ApiService.instance.search('', pincode: '508213', lang: 'all');
+    expect(api.requests.first.queryParameters['pincode'], '508213');
+    expect(api.requests.first.queryParameters.containsKey('q'), isFalse);
+    final r = await ApiService.instance
+        .search('సూర్యాపేట', district: 'Suryapet', category: 'politics');
+    expect(api.requests.last.queryParameters['q'], 'సూర్యాపేట');
+    expect(r.error, 'Invalid term');
+  });
   group('response', () {
     test('sections are read in the recommended order, empty ones dropped', () {
       final r = SearchResult.parse(_universal(
@@ -300,6 +461,14 @@ void main() {
     });
 
     test('401 is retried once (as a guest), then succeeds', () async {
+      final app = AppState.instance;
+      app.isLoggedIn = true;
+      app.authToken = 'test-access';
+      app.refreshToken = null;
+      addTearDown(() {
+        app.isLoggedIn = false;
+        app.authToken = null;
+      });
       final api = _Api([
         (
           401,
@@ -312,6 +481,8 @@ void main() {
       ApiClient.instance.dio.httpClientAdapter = api;
       final r = await ApiService.instance.search('xy');
       expect(api.requests, hasLength(2));
+      expect(api.requests.first.headers['Authorization'], 'Bearer test-access');
+      expect(api.requests.last.headers['Authorization'], isNull);
       expect(r.errorKind, isNull);
     });
 
@@ -337,8 +508,153 @@ void main() {
       await t.pump(const Duration(milliseconds: 500)); // debounce
       await t.pump();
       await t.pump();
+      // Visible parent boundaries may start their own asynchronous decisions.
+      for (var i = 0; i < 3; i++) {
+        await t.pump(const Duration(milliseconds: 20));
+      }
     }
 
+    testWidgets('non-article search rows get decisions, recommendations do not',
+        (t) async {
+      final api = _Api([
+        (
+          200,
+          _universal(polls: [
+            {'id': 'p1', 'question': 'Who will win?'}
+          ], recommendations: [
+            _article('r1', 'Recommended')
+          ])
+        )
+      ], ads: [
+        {
+          'id': 'poll-search-ad',
+          'ad_type': 'banner',
+          'placement_zone': 'search',
+          'image_url': 'https://fixture.invalid/poll.png'
+        }
+      ]);
+      ApiClient.instance.dio.httpClientAdapter = api;
+      await t.pumpWidget(const MaterialApp(home: SearchScreen()));
+      await type(t, 'poll');
+      await t.pump(const Duration(milliseconds: 300));
+      expect(api.decisions.single.data['placement_zone'], 'search');
+      expect(api.decisions.single.data['content_index'], 1);
+      expect(find.byType(UnifiedAdWidget), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+      await t.pump(const Duration(seconds: 1));
+    });
+
+    testWidgets(
+        'Suryapet autocomplete opens reporter-only results and pages without changing home',
+        (t) async {
+      final api = _Api([
+        (200, localPage(1, ['a'])),
+        (200, localPage(2, ['a', 'b']))
+      ])
+        ..places = [place];
+      ApiClient.instance.dio.httpClientAdapter = api;
+      final home = AppState.instance.district;
+      await t.pumpWidget(const MaterialApp(home: SearchScreen()));
+      await type(t, 'Surya');
+      expect(api.locations.single.queryParameters, {'q': 'Surya', 'limit': 10});
+      expect(api.requests, isEmpty);
+      await t.tap(find.text('Suryapet'));
+      for (var i = 0; i < 8; i++) {
+        await t.pump(const Duration(milliseconds: 80));
+      }
+      expect(find.text('Reporter news (41)'), findsOneWidget);
+      expect(find.text('Reporter story a'), findsOneWidget);
+      expect(find.text('No results found'), findsNothing);
+      expect(api.requests.single.queryParameters, {
+        'lang': 'all',
+        'state': 'Telangana',
+        'district': 'Suryapet',
+        'page': 1,
+        'page_size': 20,
+        'ugc_page': 1,
+        'ugc_page_size': 20
+      });
+      await t.tap(find.text('See all'));
+      for (var i = 0; i < 10; i++) {
+        await t.pump(const Duration(milliseconds: 80));
+      }
+      expect(api.requests.last.queryParameters,
+          {...api.requests.first.queryParameters, 'ugc_page': 2});
+      expect(find.text('Reporter story a'), findsOneWidget);
+      expect(find.text('Reporter story b'), findsOneWidget);
+      expect(AppState.instance.district, home);
+      await t.pumpWidget(const SizedBox.shrink());
+      await t.pump(const Duration(seconds: 1));
+    });
+    testWidgets('clearing a partial term cancels the pending content search',
+        (t) async {
+      final api = _Api([(200, _universal())])..places = [place];
+      ApiClient.instance.dio.httpClientAdapter = api;
+      await t.pumpWidget(const MaterialApp(home: SearchScreen()));
+      await type(t, 'Surya');
+      await t.enterText(find.byType(TextField), '');
+      await t.pump(const Duration(seconds: 1));
+      expect(api.requests, isEmpty);
+      expect(find.text('Suryapet'), findsNothing);
+    });
+    testWidgets('keyboard submission reuses the completed pincode lookup',
+        (t) async {
+      final api = _Api([(200, _universal())]);
+      ApiClient.instance.dio.httpClientAdapter = api;
+      await t.pumpWidget(const MaterialApp(home: SearchScreen()));
+      await type(t, '508213');
+      await t.testTextInput.receiveAction(TextInputAction.search);
+      await t.pump(const Duration(milliseconds: 500));
+      expect(api.requests.single.queryParameters['q'], '508213');
+      expect(api.locations, isEmpty);
+    });
+    testWidgets(
+        'reporter page failure retains the first page, retry uses the same filters and cursor',
+        (t) async {
+      final api = _Api([
+        (
+          503,
+          {
+            'errors': {'detail': 'unavailable'}
+          }
+        ),
+        (200, localPage(2, ['b']))
+      ]);
+      ApiClient.instance.dio.httpClientAdapter = api;
+      await t.pumpWidget(MaterialApp(
+          home: SearchAllArticlesScreen(
+              query: 'Accident',
+              ugc: true,
+              result: SearchResult.parse(localPage(1, ['a']), filters: const {
+                'district': 'Suryapet',
+                'lang': 'te',
+                'category': 'politics'
+              }))));
+      for (var i = 0; i < 6; i++) {
+        await t.pump(const Duration(milliseconds: 80));
+      }
+      expect(find.text('Reporter story a'), findsOneWidget);
+      await t.tap(find.byKey(const Key('search_more_retry')));
+      for (var i = 0; i < 6; i++) {
+        await t.pump(const Duration(milliseconds: 80));
+      }
+      expect(api.requests, hasLength(2));
+      for (final request in api.requests) {
+        expect(request.queryParameters, {
+          'q': 'Accident',
+          'district': 'Suryapet',
+          'lang': 'te',
+          'category': 'politics',
+          'page': 1,
+          'page_size': 20,
+          'ugc_page': 2,
+          'ugc_page_size': 20
+        });
+      }
+      expect(find.text('Reporter story b'), findsOneWidget);
+      await t.pumpWidget(const SizedBox.shrink());
+      await t.pump(const Duration(seconds: 1));
+    });
     testWidgets('grouped sections, with the counts', (t) async {
       ApiClient.instance.dio.httpClientAdapter = _Api([
         (
@@ -505,37 +821,48 @@ void main() {
       expect(find.byKey(const ValueKey('search_more_retry')), findsOneWidget);
     });
 
-    testWidgets('search ads show between the results', (t) async {
-      AdRepository.instance.clearCache();
-      addTearDown(AdRepository.instance.clearCache);
-      ApiClient.instance.dio.httpClientAdapter = _Api(
-        [
-          (
-            200,
-            _paged([_article('a1', 'First'), _article('a2', 'Second')],
-                hasNext: false)
-          )
-        ],
-        ads: [
-          {
-            'id': 'ad-1',
-            'ad_type': 'banner',
-            'placement_zone': 'search',
-            'image_url': 'https://cdn.example.com/ad.jpg',
-            'destination_url': 'https://example.com',
-            'display_frequency': 1,
-          },
-        ],
-      );
-      await t.pumpWidget(const MaterialApp(home: SearchScreen()));
-      await type(t, 'news');
-      for (var i = 0; i < 5; i++) {
-        await t.pump(const Duration(milliseconds: 100));
-      }
-      expect(find.byType(UnifiedAdWidget), findsWidgets);
-      await t.pumpWidget(const SizedBox());
-      await t.pump(const Duration(seconds: 5));
-    });
+    for (final sectionsOnly in [false, true]) {
+      testWidgets(
+          'search ads show between the results (sectionsOnly=$sectionsOnly)',
+          (t) async {
+        AdRepository.instance.clearCache();
+        addTearDown(AdRepository.instance.clearCache);
+        final api = _Api(
+          [
+            (
+              200,
+              sectionsOnly
+                  ? (_universal(
+                      articles: [_article('a1', 'First'), _article('a2', 'Second')])
+                    ..['data']['results'] = [])
+                  : _paged([_article('a1', 'First'), _article('a2', 'Second')],
+                      hasNext: false)
+            )
+          ],
+          ads: [
+            {
+              'id': 'ad-1',
+              'ad_type': 'banner',
+              'placement_zone': 'search',
+              'image_url': 'https://cdn.example.com/ad.jpg',
+              'destination_url': 'https://example.com',
+              'display_frequency': 1,
+            },
+          ],
+        );
+        ApiClient.instance.dio.httpClientAdapter = api;
+        await t.pumpWidget(const MaterialApp(home: SearchScreen()));
+        await type(t, 'news');
+        for (var i = 0; i < 5; i++) {
+          await t.pump(const Duration(milliseconds: 100));
+        }
+        expect(api.decisions, isNotEmpty);
+        expect(find.byType(UnifiedAdWidget), findsWidgets);
+        expect((api.decisions.first.data as Map)['content_index'], 1);
+        await t.pumpWidget(const SizedBox());
+        await t.pump(const Duration(seconds: 5));
+      });
+    }
 
     testWidgets('429: the wait message, no Retry button', (t) async {
       ApiClient.instance.dio.httpClientAdapter = _Api([

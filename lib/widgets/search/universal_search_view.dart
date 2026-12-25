@@ -1,5 +1,9 @@
+import '../../core/ads/ad_opportunity.dart';
+import '../../core/ads/ad_host_capabilities.dart';
+import '../ads/indexed_ad_boundary.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/ads/ad_insertion.dart';
@@ -9,7 +13,6 @@ import '../../models/category.dart';
 import '../../models/live_news.dart';
 import '../../models/news_article.dart';
 import '../../models/notification_target.dart';
-import '../../models/poll.dart';
 import '../../models/unified_feed_item.dart';
 import '../../models/video_item.dart';
 import '../../screens/category_screen.dart';
@@ -32,7 +35,7 @@ bool get _telugu => AppState.instance.language == 'Telugu';
 /// Section headings, in Telugu and English.
 const Map<String, (String, String)> _sectionTitles = {
   'articles': ('వార్తలు', 'Articles'),
-  'ugc': ('సిటిజన్ వార్తలు', 'Citizen news'),
+  'ugc': ('రిపోర్టర్ వార్తలు', 'Reporter news'),
   'live_news': ('లైవ్ న్యూస్', 'Live news'),
   'videos': ('వీడియోలు', 'Videos'),
   'posters': ('పోస్టర్లు', 'Posters'),
@@ -122,7 +125,18 @@ Future<void> openSearchItem(
               UnifiedFeedItem.fromJson({...item, 'type': 'ugc'}).toArticle()));
       return;
     case 'polls':
-      push(PollDetailScreen(poll: Poll.fromJson(item)));
+      try {
+        final fresh = await ApiService.instance
+            .fetchPollDetail(item['id']?.toString() ?? '');
+        if (!context.mounted) return;
+        push(PollDetailScreen(poll: fresh));
+      } catch (_) {
+        if (!context.mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(_telugu
+                ? 'ఈ పోల్ అందుబాటులో లేదు. సెర్చ్ రిఫ్రెష్ చేసి మళ్లీ ప్రయత్నించండి.'
+                : 'This poll is unavailable. Refresh search and try again.')));
+      }
       return;
     case 'posters':
       push(PosterDetailScreen(poster: item));
@@ -240,8 +254,18 @@ class UniversalSearchResults extends StatelessWidget {
     required this.query,
     required this.presentedArticles,
     required this.onSearchTerm,
+    this.adOpportunities,
+    this.adRequestsEnabled = true,
+    this.onPlace,
+    this.placeLabel,
+    this.fallbackPlaces = const [],
   });
 
+  final AdOpportunity? adOpportunities;
+  final bool adRequestsEnabled;
+  final ValueChanged<SearchPlace>? onPlace;
+  final String? placeLabel;
+  final List<SearchPlace> fallbackPlaces;
   final SearchResult result;
   final String query;
 
@@ -256,7 +280,11 @@ class UniversalSearchResults extends StatelessWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final children = <Widget>[];
 
-    if (result.noDirectResults) {
+    final places = result.locations.isEmpty ? fallbackPlaces : result.locations;
+    if (places.isNotEmpty && onPlace != null) {
+      children.add(SearchPlaces(places: places, onSelect: onPlace!));
+    }
+    if ((result.showEmpty && places.isEmpty) || result.suggestions.isNotEmpty) {
       children.add(_NoDirectResults(
           suggestions: result.suggestions, onSearchTerm: onSearchTerm));
     }
@@ -268,9 +296,20 @@ class UniversalSearchResults extends StatelessWidget {
     if (result.articles.isNotEmpty && !keys.contains('articles')) {
       keys.insert(0, 'articles');
     }
+    // Count rendered result rows, not hidden carousel items or suggested
+    // searches. This also gives searches without any articles a real slot.
+    final shown = presentedArticles.take(articlePreview).toList();
+    final reports = result.reporters;
+    final preview = reports.take(3).toList();
+    final totalRows = shown.where((entry) => !entry.isAd).length +
+        preview.length +
+        keys
+            .where((key) =>
+                key != 'articles' && key != 'ugc' && key != 'recommendations')
+            .length;
+    var row = 0;
     for (final key in keys) {
       if (key == 'articles') {
-        final shown = presentedArticles.take(articlePreview + 1).toList();
         final all = result.articles;
         children.add(_SectionHeader(
           title: sectionTitle(key),
@@ -280,7 +319,9 @@ class UniversalSearchResults extends StatelessWidget {
                   context,
                   MaterialPageRoute(
                       builder: (_) => SearchAllArticlesScreen(
-                          query: query, result: result)))
+                          query: query,
+                          placeLabel: placeLabel,
+                          result: result)))
               : null,
         ));
         for (final entry in shown) {
@@ -291,11 +332,57 @@ class UniversalSearchResults extends StatelessWidget {
               exposureKey: entry.stableKey,
             ));
           } else {
-            children.add(SearchArticleTile(article: entry.content!));
+            final article = entry.content!;
+            row++;
+            final card = SearchArticleTile(article: article);
+            children.add(adOpportunities == null
+                ? card
+                : IndexedAdBoundary(
+                    key: ValueKey(
+                        'search_preview_${query}_${row}_${article.id}'),
+                    controller: adOpportunities!,
+                    requestEnabled: adRequestsEnabled,
+                    index: row,
+                    total: totalRows,
+                    language: article.language,
+                    category: article.category,
+                    child: card));
           }
           children.add(Divider(
               height: 16,
               color: isDark ? AppColors.borderDark : AppColors.borderLight));
+        }
+        continue;
+      }
+      if (key == 'ugc') {
+        children.add(_SectionHeader(
+            title: sectionTitle(key),
+            count: result.ugcTotal > 0 ? result.ugcTotal : reports.length,
+            onSeeAll: reports.length > preview.length || result.hasMoreUgc
+                ? () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => SearchAllArticlesScreen(
+                            query: query,
+                            placeLabel: placeLabel,
+                            result: result,
+                            ugc: true)))
+                : null));
+        for (final report in preview) {
+          row++;
+          final card = UgcReportCard(
+              report: report, key: ValueKey('search_report_${report.id}'));
+          children.add(adOpportunities == null
+              ? card
+              : IndexedAdBoundary(
+                  key: ValueKey('search_ugc_${query}_${report.id}'),
+                  controller: adOpportunities!,
+                  requestEnabled: adRequestsEnabled,
+                  index: row,
+                  total: totalRows,
+                  language: report.language,
+                  category: report.category,
+                  child: card));
         }
         continue;
       }
@@ -313,16 +400,89 @@ class UniversalSearchResults extends StatelessWidget {
             : () => Navigator.push(
                 context, MaterialPageRoute(builder: (_) => seeAll)),
       ));
-      children.add(
-          _SectionRow(section: key, items: items, onSearchTerm: onSearchTerm));
+      final section =
+          _SectionRow(section: key, items: items, onSearchTerm: onSearchTerm);
+      if (key == 'recommendations' || adOpportunities == null) {
+        children.add(section);
+      } else {
+        row++;
+        children.add(IndexedAdBoundary(
+          key: ValueKey('search_section_${query}_$key'),
+          controller: adOpportunities!,
+          requestEnabled: adRequestsEnabled,
+          index: row,
+          total: totalRows,
+          child: section,
+        ));
+      }
       children.add(const SizedBox(height: 12));
     }
 
+    if (result.related.isNotEmpty && onPlace != null) {
+      children.add(SearchPlaces(
+          places: result.related, onSelect: onPlace!, related: true));
+    }
     return ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
       key: const ValueKey('universal_search_results'),
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
       children: children,
     );
+  }
+}
+
+class SearchPlaces extends StatefulWidget {
+  const SearchPlaces(
+      {super.key,
+      required this.places,
+      required this.onSelect,
+      this.related = false});
+  final List<SearchPlace> places;
+  final ValueChanged<SearchPlace> onSelect;
+  final bool related;
+  @override
+  State<SearchPlaces> createState() => _SearchPlacesState();
+}
+
+class _SearchPlacesState extends State<SearchPlaces> {
+  bool expanded = false;
+  @override
+  Widget build(BuildContext context) {
+    final names = _telugu
+        ? const {
+            'state': 'రాష్ట్రం',
+            'district': 'జిల్లా',
+            'subdistrict': 'మండలం',
+            'village': 'గ్రామం'
+          }
+        : const {
+            'state': 'State',
+            'district': 'District',
+            'subdistrict': 'Mandal',
+            'village': 'Village'
+          };
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      _SectionHeader(
+          title: widget.related
+              ? (_telugu ? 'సమీప ప్రాంతాలు' : 'Related locations')
+              : (_telugu ? 'సరిపోలే ప్రాంతాలు' : 'Matching locations'),
+          onSeeAll: !expanded && widget.places.length > 3
+              ? () => setState(() => expanded = true)
+              : null),
+      for (final place
+          in widget.places.take(expanded ? widget.places.length : 3))
+        ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.place_outlined, color: AppColors.primary),
+            title: Text(place.label(_telugu)),
+            subtitle: Text([
+              names[place.type]!,
+              for (final entry in place.fields.entries.toList().reversed)
+                if (entry.key != place.type) entry.value,
+            ].join(' • ')),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: () => widget.onSelect(place)),
+    ]);
   }
 }
 
@@ -511,16 +671,18 @@ class _NoDirectResults extends StatelessWidget {
       padding: const EdgeInsets.symmetric(vertical: 16),
       child: Column(
         children: [
-          Icon(Icons.search_off_rounded,
-              size: 48, color: isDark ? Colors.white24 : Colors.black26),
-          const SizedBox(height: 8),
-          Text(
-            _telugu ? 'నేరుగా సరిపోలే ఫలితాలు లేవు' : 'No direct matches',
-            style: TextStyle(
-                fontWeight: FontWeight.w700,
-                fontSize: 15,
-                color: isDark ? AppColors.textLight : AppColors.textDark),
-          ),
+          if (suggestions.isEmpty) ...[
+            Icon(Icons.search_off_rounded,
+                size: 48, color: isDark ? Colors.white24 : Colors.black26),
+            const SizedBox(height: 8),
+            Text(
+              _telugu ? 'నేరుగా సరిపోలే ఫలితాలు లేవు' : 'No direct matches',
+              style: TextStyle(
+                  fontWeight: FontWeight.w700,
+                  fontSize: 15,
+                  color: isDark ? AppColors.textLight : AppColors.textDark),
+            ),
+          ],
           if (suggestions.isNotEmpty) ...[
             const SizedBox(height: 12),
             Text(_telugu ? 'ఇవి ప్రయత్నించండి' : 'Try these',
@@ -612,8 +774,6 @@ class SearchArticleTile extends StatelessWidget {
 /// Null where the app has none (the row then has no "See all").
 Widget? seeAllScreenFor(String section) {
   switch (section) {
-    case 'ugc':
-      return const UgcFeedScreen();
     case 'live_news':
       return const LiveNewsScreen();
     case 'epapers':
@@ -623,10 +783,16 @@ Widget? seeAllScreenFor(String section) {
 }
 
 /// "See all" for articles: every article the search returned, in one list.
-/// The search API has no pagination, so nothing more is requested.
+/// Each route advances just its own section, preserving the original filters.
 class SearchAllArticlesScreen extends StatefulWidget {
   const SearchAllArticlesScreen(
-      {super.key, required this.query, required this.result});
+      {super.key,
+      required this.query,
+      required this.result,
+      this.placeLabel,
+      this.ugc = false});
+  final bool ugc;
+  final String? placeLabel;
 
   final String query;
 
@@ -639,21 +805,40 @@ class SearchAllArticlesScreen extends StatefulWidget {
 }
 
 class _SearchAllArticlesScreenState extends State<SearchAllArticlesScreen> {
+  final _adOpportunities = AdOpportunity(AdHostCapabilities.search);
+  @override
+  void dispose() {
+    _cancel.cancel();
+    _adOpportunities.dispose();
+    super.dispose();
+  }
+
+  final _cancel = CancelToken();
   late SearchResult _result = widget.result;
+  bool get _hasMore => widget.ugc ? _result.hasMoreUgc : _result.hasNext;
   bool _loading = false;
   SearchErrorKind? _loadError;
 
   /// The next page, added after what is shown. A failure keeps the list.
   Future<void> _loadMore() async {
-    if (_loading || !_result.hasNext) return;
+    if (_loading || !_hasMore) return;
     setState(() {
       _loading = true;
       _loadError = null;
     });
     final next = await ApiService.instance.search(
       widget.query,
-      lang: AppState.instance.contentLanguage,
-      page: _result.page + 1,
+      lang: _result.filters['lang'],
+      state: _result.filters['state'],
+      district: _result.filters['district'],
+      subdistrict: _result.filters['subdistrict'],
+      village: _result.filters['village'],
+      city: _result.filters['city'],
+      pincode: _result.filters['pincode'],
+      category: _result.filters['category'],
+      page: _result.page + (widget.ugc ? 0 : 1),
+      ugcPage: _result.ugcPage + (widget.ugc ? 1 : 0),
+      cancelToken: _cancel,
     );
     if (!mounted) return;
     setState(() {
@@ -661,7 +846,7 @@ class _SearchAllArticlesScreenState extends State<SearchAllArticlesScreen> {
       if (next.errorKind != null) {
         _loadError = next.errorKind;
       } else {
-        _result = _result.appendPage(next);
+        _result = _result.appendPage(next, ugc: widget.ugc);
       }
     });
   }
@@ -699,11 +884,23 @@ class _SearchAllArticlesScreenState extends State<SearchAllArticlesScreen> {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final articles = _result.articles;
-    final showFooter = _result.hasNext;
+    final articles = widget.ugc ? _result.reporters : _result.articles;
+    final showFooter = _hasMore;
+    final heading = sectionTitle(widget.ugc ? 'ugc' : 'articles');
+    final term = widget.query.isEmpty
+        ? widget.placeLabel ??
+            widget.result.filters.entries
+                .where((e) => const [
+                      'state',
+                      'district',
+                      'subdistrict',
+                      'village'
+                    ].contains(e.key))
+                .map((e) => e.value)
+                .lastOrNull
+        : widget.query;
     return Scaffold(
-      appBar:
-          AppBar(title: Text('${sectionTitle('articles')}: ${widget.query}')),
+      appBar: AppBar(title: Text(term == null ? heading : '$heading • $term')),
       body: ListView.separated(
         padding: const EdgeInsets.all(16),
         itemCount: articles.length + (showFooter ? 1 : 0),
@@ -712,7 +909,16 @@ class _SearchAllArticlesScreenState extends State<SearchAllArticlesScreen> {
             color: isDark ? AppColors.borderDark : AppColors.borderLight),
         itemBuilder: (context, i) => i == articles.length
             ? _buildFooter()
-            : SearchArticleTile(article: articles[i]),
+            : IndexedAdBoundary(
+                key: ValueKey('search_all_${i}_${articles[i].id}'),
+                controller: _adOpportunities,
+                index: i + 1,
+                total: articles.length,
+                language: articles[i].language,
+                category: articles[i].category,
+                child: widget.ugc
+                    ? UgcReportCard(report: articles[i])
+                    : SearchArticleTile(article: articles[i])),
       ),
     );
   }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' hide Category;
 import 'package:flutter/widgets.dart' show BuildContext;
@@ -64,9 +65,21 @@ class UgcController extends ChangeNotifier {
   UgcErrorKind? _errorKind;
   String? _submissionId;
 
-  /// Set when POST /submit/ got no response, so it may or may not exist on
-  /// the server. Cleared once My Submissions has been checked.
+  /// Persisted before POST /submit/. Remains until creation is confirmed or
+  /// definitively rejected; an empty lookup does not prove rejection.
   DateTime? _unconfirmedSubmitAt;
+  bool _keepRejectedDraft = false;
+  String? _unconfirmedTitle;
+  String? _unconfirmedMobile;
+  String? _unconfirmedForm;
+
+  String get _formKey => jsonEncode([
+        _title.trim(),
+        _description.trim(),
+        _category,
+        _type.name,
+        _type == PostType.image ? _selectedImagePaths : _selectedVideoPaths,
+      ]);
   CancelToken? _cancelToken;
 
   // Draft recovery flag
@@ -432,6 +445,10 @@ class UgcController extends ChangeNotifier {
     _type =
         draft.type.toUpperCase() == 'VIDEO' ? PostType.video : PostType.image;
     _submissionId = draft.submissionId;
+    _keepRejectedDraft = draft.uploadStatus == UgcUploadStatus.failed;
+    _unconfirmedSubmitAt = draft.unconfirmedSubmitAt;
+    _unconfirmedTitle = draft.unconfirmedTitle ?? draft.title.trim();
+    _unconfirmedMobile = draft.mobile;
 
     // Validate local files
     final missing = await draft.findMissingFiles();
@@ -448,6 +465,7 @@ class UgcController extends ChangeNotifier {
     }
 
     _pendingDraft = null;
+    _unconfirmedForm = draft.unconfirmedForm ?? _formKey;
     notifyListeners();
   }
 
@@ -471,12 +489,16 @@ class UgcController extends ChangeNotifier {
     _subdistrict = '';
     _district = '';
     _stateName = '';
+    _keepRejectedDraft = false;
     _status = UgcUploadStatus.idle;
     _uploadProgress = 0.0;
     _errorMessage = null;
     _errorKind = null;
     _submissionId = null;
     _unconfirmedSubmitAt = null;
+    _unconfirmedMobile = null;
+    _unconfirmedForm = null;
+    _unconfirmedTitle = null;
     _lastCompletedSubmissionId = null;
     _pendingDraft = null;
     _missingFilesWarning.clear();
@@ -490,40 +512,55 @@ class UgcController extends ChangeNotifier {
 
   void _autoSaveDraft() {
     // Ordinary drafts are not kept: the post screen always opens clean.
-    // The one exception is an unfinished upload — the backend has already
+    // Uncertain creation and unfinished uploads survive reopening. For an
+    // unfinished upload the backend has already
     // created the submission (submission_id) but the media did not finish.
     // That must survive an app restart, or the retry would create a
     // duplicate submission (backend handover: keep submission_id, never
     // recreate).
     final id = _submissionId;
-    if (id == null || id.isEmpty) return;
-    _draftRepository.saveDraft(UgcDraft(
-      title: _title,
-      description: _description,
-      category: _category,
-      type: _type == PostType.image ? 'IMAGE' : 'VIDEO',
-      filePaths:
-          _type == PostType.image ? _selectedImagePaths : _selectedVideoPaths,
-      submissionId: id,
-      uploadStatus: _status,
-      locationLat: AppState.instance.latitude?.toString(),
-      locationLon: AppState.instance.longitude?.toString(),
-      village: village,
-      subdistrict: subdistrict,
-      district: district,
-      stateName: stateName,
-      locationEdited: _locationEdited,
-      mobile: AppState.instance.ugcVerifiedMobile,
-    ));
+    if (!_keepRejectedDraft &&
+        (id == null || id.isEmpty) &&
+        _unconfirmedSubmitAt == null) {
+      return;
+    }
+    _draftRepository.saveDraft(_recoveryDraft());
   }
 
+  UgcDraft _recoveryDraft() => UgcDraft(
+        title: _title,
+        description: _description,
+        category: _category,
+        type: _type == PostType.image ? 'IMAGE' : 'VIDEO',
+        filePaths:
+            _type == PostType.image ? _selectedImagePaths : _selectedVideoPaths,
+        submissionId: _submissionId,
+        unconfirmedSubmitAt: _unconfirmedSubmitAt,
+        unconfirmedTitle: _unconfirmedTitle,
+        unconfirmedForm: _unconfirmedForm,
+        uploadStatus: _status,
+        locationLat: AppState.instance.latitude?.toString(),
+        locationLon: AppState.instance.longitude?.toString(),
+        village: village,
+        subdistrict: subdistrict,
+        district: district,
+        stateName: stateName,
+        locationEdited: _locationEdited,
+        mobile: _unconfirmedMobile ?? AppState.instance.ugcVerifiedMobile,
+      );
+
   /// On opening the post screen: brings back an unfinished upload (one with
-  /// a backend submission_id) so the retry continues that submission. Any
+  /// a backend submission_id or an uncertain POST) so retry reconciles first. Any
   /// other leftover draft is dropped — the screen opens clean.
   Future<bool> resumeUnfinishedUpload() async {
+    final owner = AppState.instance.accountEpoch;
     final draft = await _draftRepository.loadDraft();
+    if (owner != AppState.instance.accountEpoch) return false;
     final id = draft?.submissionId;
-    if (draft == null || id == null || id.isEmpty) {
+    if (draft == null ||
+        ((id == null || id.isEmpty) &&
+            draft.unconfirmedSubmitAt == null &&
+            draft.uploadStatus != UgcUploadStatus.failed)) {
       if (draft != null) await _draftRepository.clearDraft();
       return false;
     }
@@ -567,7 +604,10 @@ class UgcController extends ChangeNotifier {
 
   /// Primary action called when the user taps Submit or Retry.
   Future<bool> submitNews(BuildContext context) async {
-    if (isSubmittingOrUploading) return false;
+    final owner = AppState.instance.accountEpoch;
+    if (isSubmittingOrUploading || _status == UgcUploadStatus.completed) {
+      return false;
+    }
     _errorKind = null;
 
     // 0. Backend-imposed restrictions: don't hammer the server.
@@ -657,6 +697,7 @@ class UgcController extends ChangeNotifier {
       notifyListeners();
       return false;
     }
+    if (owner != AppState.instance.accountEpoch) return false;
     final mobile = AppState.instance.ugcVerifiedMobile;
     // Backend enums are uppercase (content_type TEXT|IMAGE|VIDEO, media_type
     // IMAGE|VIDEO|SHORT_VIDEO); lowercase fails serializer validation.
@@ -672,20 +713,27 @@ class UgcController extends ChangeNotifier {
       notifyListeners();
       try {
         final existing = await _ugcRepository.findRecentSubmission(
-          title: _title,
+          title: _unconfirmedTitle ?? _title.trim(),
           since: unconfirmedAt.subtract(const Duration(minutes: 2)),
         );
-        _unconfirmedSubmitAt = null;
-        if (existing != null) {
-          _submissionId = existing;
-          _autoSaveDraft();
+        // Absence is not proof of rejection: the first request may still
+        // commit. Never create another submission while its outcome is unknown.
+        if (existing == null ||
+            _unconfirmedMobile != mobile ||
+            _unconfirmedForm != _formKey ||
+            _unconfirmedTitle != _title.trim()) {
+          throw StateError('Previous submission is not confirmed.');
         }
+        if (owner != AppState.instance.accountEpoch) return false;
+        _submissionId = existing;
+        _unconfirmedSubmitAt = null;
+        await _draftRepository.saveRecoveryDraft(_recoveryDraft());
       } catch (_) {
         _status = UgcUploadStatus.failed;
         _errorKind = UgcErrorKind.network;
         _errorMessage = _t(
-            'మునుపటి సమర్పణ స్థితిని నిర్ధారించలేకపోయాము. కనెక్షన్ తనిఖీ చేసి మళ్లీ ప్రయత్నించండి.',
-            'Could not confirm the previous submit. Check your connection and try again.');
+            'మునుపటి సమర్పణ స్థితి ఇంకా నిర్ధారణ కాలేదు. కొత్తగా సమర్పించే ముందు నా సమర్పణలు తనిఖీ చేయండి.',
+            'The previous submission is not confirmed yet. Check My Submissions before starting another.');
         notifyListeners();
         return false;
       }
@@ -697,6 +745,20 @@ class UgcController extends ChangeNotifier {
       notifyListeners();
 
       final attemptAt = DateTime.now();
+      _unconfirmedSubmitAt = attemptAt;
+      _unconfirmedTitle = _title.trim();
+      _unconfirmedMobile = mobile;
+      _unconfirmedForm = _formKey;
+      try {
+        // Write ahead: process death after sending must not allow a fresh POST.
+        await _draftRepository.saveRecoveryDraft(_recoveryDraft());
+      } catch (_) {
+        _unconfirmedSubmitAt = null;
+        _status = UgcUploadStatus.failed;
+        _errorMessage = 'Could not save recovery state. Please try again.';
+        notifyListeners();
+        return false;
+      }
       try {
         final submissionPayload = {
           'mobile': mobile,
@@ -727,16 +789,30 @@ class UgcController extends ChangeNotifier {
             'lat/lon=${submissionPayload['location_lat'] != null}/'
             '${submissionPayload['location_lon'] != null} '
             'fields=${submissionPayload.keys.join(',')}');
+        if (owner != AppState.instance.accountEpoch) return false;
         final response = await _ugcRepository.submitPost(submissionPayload);
+        if (owner != AppState.instance.accountEpoch) return false;
         _submissionId =
             (response['submission_id'] ?? response['id'])?.toString();
-        _autoSaveDraft();
+        if (_submissionId?.trim().isNotEmpty == true) {
+          _unconfirmedSubmitAt = null;
+        }
+        await _draftRepository.saveRecoveryDraft(_recoveryDraft());
       } catch (e) {
         // No response (timeout / dropped connection): the server may still
         // have created it. The next attempt checks before re-posting.
-        if (UgcApiError.from(e).kind == UgcErrorKind.network) {
-          _unconfirmedSubmitAt = attemptAt;
+        if (owner != AppState.instance.accountEpoch) return false;
+        final failure = UgcApiError.from(e);
+        // Only a definitive client rejection clears the write-ahead marker.
+        // 5xx, connection loss, cancellation and malformed replies are uncertain.
+        final code = failure.statusCode;
+        if (code != null && code >= 400 && code < 500 && code != 408) {
+          _unconfirmedSubmitAt = null;
+          _keepRejectedDraft = true;
+          _status = UgcUploadStatus.failed;
+          await _draftRepository.saveDraft(_recoveryDraft());
         }
+
         return _failFromBackend(
             e,
             _t('వార్తను సమర్పించడం విఫలమైంది. దయచేసి మళ్ళీ ప్రయత్నించండి.',
@@ -759,38 +835,15 @@ class UgcController extends ChangeNotifier {
     _cancelToken = CancelToken();
     notifyListeners();
 
-    bool uploadSuccess = false;
-    int retryCount = 0;
-    const maxRetries = 2;
-
-    while (!uploadSuccess && retryCount <= maxRetries) {
-      try {
-        if (_type == PostType.image) {
-          if (_selectedImagePaths.length == 1) {
-            await _ugcRepository.uploadMedia(
-              submissionId: _submissionId!,
-              mobile: mobile,
-              mediaType: mediaType,
-              filePath: _selectedImagePaths.first,
-              onSendProgress: _onSendProgress,
-              cancelToken: _cancelToken,
-            );
-          } else {
-            await _ugcRepository.uploadMediaBatch(
-              submissionId: _submissionId!,
-              mobile: mobile,
-              filePaths: _selectedImagePaths,
-              mediaTypes: List.filled(_selectedImagePaths.length, mediaType),
-              onSendProgress: _onSendProgress,
-              cancelToken: _cancelToken,
-            );
-          }
-        } else if (_selectedVideoPaths.length == 1) {
+    if (owner != AppState.instance.accountEpoch) return false;
+    try {
+      if (_type == PostType.image) {
+        if (_selectedImagePaths.length == 1) {
           await _ugcRepository.uploadMedia(
             submissionId: _submissionId!,
             mobile: mobile,
             mediaType: mediaType,
-            filePath: _selectedVideoPaths.first,
+            filePath: _selectedImagePaths.first,
             onSendProgress: _onSendProgress,
             cancelToken: _cancelToken,
           );
@@ -798,47 +851,49 @@ class UgcController extends ChangeNotifier {
           await _ugcRepository.uploadMediaBatch(
             submissionId: _submissionId!,
             mobile: mobile,
-            filePaths: _selectedVideoPaths,
-            mediaTypes: List.filled(_selectedVideoPaths.length, mediaType),
+            filePaths: _selectedImagePaths,
+            mediaTypes: List.filled(_selectedImagePaths.length, mediaType),
             onSendProgress: _onSendProgress,
             cancelToken: _cancelToken,
           );
         }
-        uploadSuccess = true;
-      } catch (e) {
-        if ((e is DioException && CancelToken.isCancel(e)) ||
-            (_cancelToken?.isCancelled ?? false)) {
-          _status = UgcUploadStatus.cancelled;
-          _errorMessage = 'అప్‌లోడ్ రద్దు చేయబడింది.';
-          notifyListeners();
-          return false;
-        }
-
-        final error = UgcApiError.from(e);
-        final status = error.statusCode;
-        // Do NOT retry 4xx client errors (validation, verification,
-        // limit, block, auth rejection…).
-        if (status != null && status >= 400 && status < 500) {
-          return _failFromBackend(
-              error,
-              _t('మీడియా అప్‌లోడ్ చెల్లుబాటు కాలేదు ($status).',
-                  'Media upload was rejected ($status).'));
-        }
-
-        // Bounded retry for transient 5xx or connection issues
-        retryCount++;
-        if (retryCount > maxRetries) {
-          _status = UgcUploadStatus.failed;
-          _errorKind = error.kind;
-          _errorMessage = error.isRetryable
-              ? 'నెట్‌వర్క్ సమస్య కారణంగా మీడియా అప్‌లోడ్ విఫలమైంది. దయచేసి మళ్ళీ ప్రయత్నించండి.'
-              : (e is AppException ? e.message : 'మీడియా అప్‌లోడ్ విఫలమైంది.');
-          notifyListeners();
-          return false;
-        }
-        await Future.delayed(Duration(seconds: retryCount));
+      } else if (_selectedVideoPaths.length == 1) {
+        await _ugcRepository.uploadMedia(
+          submissionId: _submissionId!,
+          mobile: mobile,
+          mediaType: mediaType,
+          filePath: _selectedVideoPaths.first,
+          onSendProgress: _onSendProgress,
+          cancelToken: _cancelToken,
+        );
+      } else {
+        await _ugcRepository.uploadMediaBatch(
+          submissionId: _submissionId!,
+          mobile: mobile,
+          filePaths: _selectedVideoPaths,
+          mediaTypes: List.filled(_selectedVideoPaths.length, mediaType),
+          onSendProgress: _onSendProgress,
+          cancelToken: _cancelToken,
+        );
       }
+    } catch (e) {
+      if ((e is DioException && CancelToken.isCancel(e)) ||
+          (_cancelToken?.isCancelled ?? false)) {
+        _status = UgcUploadStatus.cancelled;
+        _errorMessage = 'అప్‌లోడ్ రద్దు చేయబడింది.';
+        notifyListeners();
+        return false;
+      }
+
+      if (owner != AppState.instance.accountEpoch) return false;
+      // Leave the persisted submission ID intact. Only a reporter action
+      // may retry this multipart write after an uncertain response.
+      return _failFromBackend(
+          e,
+          _t('మీడియా అప్‌లోడ్ విఫలమైంది. మళ్లీ ప్రయత్నించండి.',
+              'Media upload failed. Please retry the upload.'));
     }
+    if (owner != AppState.instance.accountEpoch) return false;
 
     // 6. Success handling
     _status = UgcUploadStatus.completed;
@@ -877,8 +932,6 @@ class UgcController extends ChangeNotifier {
   Future<bool> _failFromBackend(Object e, String fallbackMessage) async {
     final error = UgcApiError.from(e);
     _errorKind = error.kind;
-    debugPrint('[UgcSubmit] failed ${error.statusCode} ${error.kind}: '
-        '${LogSafe.scrub(error.message)}');
     switch (error.kind) {
       case UgcErrorKind.mobileNotVerified:
         // Backend is the source of truth: drop the stale cache and verify.

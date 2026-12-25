@@ -1,7 +1,9 @@
+import '../features/growth/growth_screen.dart';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import '../core/navigation/auth_guard.dart';
 import '../services/notification_service.dart';
 import '../state/app_state.dart';
@@ -24,6 +26,8 @@ import 'my_posts_screen.dart';
 import 'reporter_wallet_screen.dart';
 import 'ad_booking_screen.dart';
 import 'device_sessions_screen.dart';
+import 'feedback_screen.dart';
+import 'rating_invitation.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../localization/app_translations.dart';
 
@@ -52,6 +56,7 @@ class _ProfileTabState extends State<ProfileTab>
   /// True while the avatar is uploading, so the save button cannot be
   /// tapped twice into two multipart requests.
   bool _savingProfile = false;
+  late final _packageInfo = PackageInfo.fromPlatform();
 
   late AnimationController _themeAnimController;
 
@@ -148,6 +153,19 @@ class _ProfileTabState extends State<ProfileTab>
                   // not find). Same CMS page as the item under About.
                   _buildContactUsButton(isDark),
                   const SizedBox(height: 16),
+                  _buildSettingsGroup(isDark, [
+                    _buildListTile(
+                      isDark: isDark,
+                      icon: Icons.feedback_outlined,
+                      title: tr('feedback_title'),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: () => Navigator.of(context).push(MaterialPageRoute(
+                        settings: const RouteSettings(name: '/feedback'),
+                        builder: (_) => const FeedbackScreen(),
+                      )),
+                    ),
+                  ]),
+                  const SizedBox(height: 16),
 
                   // 2. Dynamic Reporter Section (Guest vs Reader vs Reporter)
                   if (!state.hasJoinedAsReporter && !state.isAdmin) ...[
@@ -157,6 +175,7 @@ class _ProfileTabState extends State<ProfileTab>
                     _buildReporterDashboardCard(state, isDark),
                     const SizedBox(height: 16),
                     _buildRewardsCard(state, isDark),
+                    GrowthEntry(key: ValueKey(state.accountEpoch)),
                     const SizedBox(height: 16),
                   ],
 
@@ -197,6 +216,17 @@ class _ProfileTabState extends State<ProfileTab>
                                 builder: (_) => const AdBookingScreen()));
                       },
                     ),
+                    if (Theme.of(context).platform == TargetPlatform.android)
+                      _buildListTile(
+                        key: const Key('profile_rate_app'),
+                        isDark: isDark,
+                        icon: Icons.star_outline_rounded,
+                        title: state.language == 'Telugu'
+                            ? 'యాప్‌కు రేటింగ్ ఇవ్వండి'
+                            : 'Rate Vaaradhi News',
+                        trailing: const Icon(Icons.open_in_new_rounded, size: 18),
+                        onTap: () => openRatingListing(context, state.language == 'Telugu'),
+                      ),
                     _buildListTile(
                       isDark: isDark,
                       icon: Icons.devices_rounded,
@@ -448,12 +478,24 @@ class _ProfileTabState extends State<ProfileTab>
 
                   const SizedBox(height: 20),
                   Center(
-                    child: Text(
-                      'వారధి న్యూస్ v1.0.0',
-                      style: TextStyle(
-                          color: isDark ? Colors.white38 : Colors.black38,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600),
+                    child: FutureBuilder<PackageInfo>(
+                      future: _packageInfo,
+                      builder: (context, snapshot) {
+                        final version = snapshot.data?.version.trim() ?? '';
+                        final build = snapshot.data?.buildNumber.trim() ?? '';
+                        return Text(
+                          [
+                            'వారధి న్యూస్',
+                            if (version.isNotEmpty) 'v$version',
+                            if (build.isNotEmpty) '($build)',
+                          ].join(' '),
+                          key: const Key('profile_version'),
+                          style: TextStyle(
+                              color: isDark ? Colors.white38 : Colors.black38,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600),
+                        );
+                      },
                     ),
                   ),
                 ],
