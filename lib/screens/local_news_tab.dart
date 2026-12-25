@@ -1,6 +1,6 @@
 import 'dart:ui' as dart_ui;
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../core/ads/ad_insertion.dart';
 import '../core/navigation/auth_guard.dart';
 import '../core/navigation/app_navigator.dart';

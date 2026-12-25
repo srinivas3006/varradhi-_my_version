@@ -1,7 +1,7 @@
 import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -111,6 +111,7 @@ class FakeApi implements UgcVerificationApi {
   final List<String> idTokensSeen = [];
   final List<String> otpMobiles = [];
   bool otpOk = true;
+  DioException? smsError;
 
   @override
   Future<Map<String, dynamic>> verifyFirebasePhone(String idToken) async {
@@ -125,6 +126,7 @@ class FakeApi implements UgcVerificationApi {
   @override
   Future<bool> sendOtp(String mobile) async {
     otpMobiles.add(mobile);
+    if (smsError != null) throw smsError!;
     return true;
   }
 
@@ -191,7 +193,13 @@ void main() {
     });
 
     test('rejects non-Indian or malformed numbers', () {
-      for (final input in ['12345', '5876543210', '+1 415 555 0100', '', null]) {
+      for (final input in [
+        '12345',
+        '5876543210',
+        '+1 415 555 0100',
+        '',
+        null
+      ]) {
         expect(IndianMobile.normalize(input), isNull, reason: '$input');
       }
     });
@@ -216,8 +224,7 @@ void main() {
       // fall through to unknown and skip their handling.
       'Firebase token has no verified phone number.':
           UgcErrorKind.tokenMissingPhone,
-      'Only Indian mobile numbers are supported.':
-          UgcErrorKind.nonIndianPhone,
+      'Only Indian mobile numbers are supported.': UgcErrorKind.nonIndianPhone,
       'Submitted mobile does not match verified mobile.':
           UgcErrorKind.mobileMismatch,
       'Mobile number is not verified.': UgcErrorKind.mobileNotVerified,
@@ -337,8 +344,7 @@ void main() {
         expect(gateway.lastPhone, '+919876543210');
       });
 
-      test("another account's session is signed out, never reused",
-          () async {
+      test("another account's session is signed out, never reused", () async {
         await AppState.instance.writeUgcFirebaseOwner('someone-else');
         gateway.existingSessionToken = 'their-token';
         expect(await c.checkExistingVerification(), isFalse);
@@ -364,8 +370,7 @@ void main() {
         expect(AppState.instance.uploadVerified, isFalse);
       });
 
-      test('a successful OTP tags the kept session with the account',
-          () async {
+      test('a successful OTP tags the kept session with the account', () async {
         c.setMobile('9876543210');
         await c.sendCode();
         await c.submitCode('123456');
@@ -482,8 +487,7 @@ void main() {
       expect(c.errorMessage, 'Please use a valid Indian mobile number.');
     });
 
-    test('network failure while linking can retry without a new OTP',
-        () async {
+    test('network failure while linking can retry without a new OTP', () async {
       c.setMobile('9876543210');
       await c.sendCode();
       api.firebaseResponses.add(DioException(
@@ -517,8 +521,7 @@ void main() {
     // Client APK on 2026-10-06: the Firebase project has no Blaze plan, so
     // every OTP failed with BILLING_NOT_ENABLED and the screen showed the
     // raw code. A setup error now goes straight to the backend SMS OTP.
-    test('BILLING_NOT_ENABLED → backend SMS OTP sent automatically',
-        () async {
+    test('BILLING_NOT_ENABLED → backend SMS OTP sent automatically', () async {
       gateway.sendError = FirebaseAuthException(
           code: 'unknown',
           message: 'An internal error has occurred. [ BILLING_NOT_ENABLED ]');
@@ -534,7 +537,8 @@ void main() {
     test('CONFIGURATION_NOT_FOUND is a setup error too', () async {
       gateway.sendError = FirebaseAuthException(
           code: 'internal-error',
-          message: 'An internal error has occurred. [ CONFIGURATION_NOT_FOUND ]');
+          message:
+              'An internal error has occurred. [ CONFIGURATION_NOT_FOUND ]');
       c.setMobile('9876543210');
       await c.sendCode();
       await settle();
@@ -580,8 +584,7 @@ void main() {
       expect(AppState.instance.ugcVerifiedMobile, '9876543210');
     });
 
-    test('no Firebase on the install never calls send-otp by itself',
-        () async {
+    test('no Firebase on the install never calls send-otp by itself', () async {
       gateway.available = false;
       c.setMobile('9876543210');
       await c.sendCode();
@@ -600,8 +603,8 @@ void main() {
   });
 
   test('defaults to Firebase mode', () {
-    final c = UgcPhoneVerificationController(
-        gateway: FakeGateway(), api: FakeApi());
+    final c =
+        UgcPhoneVerificationController(gateway: FakeGateway(), api: FakeApi());
     expect(c.mode, UgcVerifyMode.firebase);
     c.dispose();
   });
@@ -621,7 +624,8 @@ void main() {
 
     tearDown(() => c.dispose());
 
-    test('happy path: mobile → backend send-otp → enter code → verify-otp → verified',
+    test(
+        'happy path: mobile → backend send-otp → enter code → verify-otp → verified',
         () async {
       c.setMobile('9876543210');
       await c.sendCode();
@@ -633,6 +637,34 @@ void main() {
       expect(c.verifiedMobile, '9876543210');
       expect(AppState.instance.uploadVerified, isTrue);
       expect(AppState.instance.ugcVerifiedMobile, '9876543210');
+    });
+
+    test('SMS rate limit also blocks repeated initial send and edit', () async {
+      final limited = backendError(429, 'Please wait');
+      limited.response!.headers.set('retry-after', '75');
+      api.smsError = limited;
+      c.setMobile('9876543210');
+      await Future.wait([c.sendCode(), c.sendCode()]);
+      expect(c.resendSecondsLeft, 75);
+      c.editNumber();
+      await c.resendCode();
+      await c.sendCode();
+      expect(api.otpMobiles, hasLength(1));
+      expect(c.errorKind, UgcErrorKind.rateLimited);
+    });
+
+    test('SMS distinguishes expired, used and invalid codes', () {
+      for (final item in {
+        'OTP expired': UgcErrorKind.expiredOtp,
+        'OTP already used': UgcErrorKind.usedOtp,
+        'Invalid OTP': UgcErrorKind.invalidOtp
+      }.entries) {
+        final e = backendError(400, item.key);
+        e.response!.data['errors']['details']['error_code'] =
+            'OTP_VERIFICATION_FAILED';
+        expect(UgcApiError.from(e).kind, item.value);
+        expect(UgcApiError.from(e).message, item.key);
+      }
     });
 
     test('invalid OTP shows error and stays on enterCode step', () async {
@@ -828,8 +860,8 @@ void main() {
       final api = FakeApi();
       final controller = UgcPhoneVerificationController(
           gateway: gateway, api: api, resendCooldown: Duration.zero);
-      await tester.pumpWidget(MaterialApp(
-          home: UgcPhoneVerifyScreen(controller: controller)));
+      await tester.pumpWidget(
+          MaterialApp(home: UgcPhoneVerifyScreen(controller: controller)));
       await tester.enterText(
           find.byKey(const Key('ugc-verify-phone')), '9876543210');
       await tester.pump();

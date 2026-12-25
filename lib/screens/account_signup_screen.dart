@@ -1,5 +1,7 @@
+import 'dart:async';
+import '../services/notification_service.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:dio/dio.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
@@ -135,15 +137,7 @@ class _AccountSignupScreenState extends State<AccountSignupScreen> {
         await AppState.instance.refreshRolesFromServer();
 
         try {
-          // Handoff device token to registered user (Backend Flow 2)
-          if (AppState.instance.fcmToken != null) {
-            await ApiService.instance.handoffDeviceToken(
-              sessionId: sessionId,
-              fcmToken: AppState.instance.fcmToken,
-              installationSecret: AppState.instance.installationSecret,
-            );
-          }
-
+          unawaited(NotificationService.instance.syncAfterLogin());
           await ApiService.instance.syncUserLocation();
         } catch (_) {
           // Account creation has succeeded; optional device sync must not

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import '../controllers/ugc_phone_verification_controller.dart';
 import '../core/errors/ugc_error.dart';
@@ -292,14 +292,16 @@ class _UgcPhoneVerifyScreenState extends State<UgcPhoneVerifyScreen> {
               _t('OTP SMS ద్వారా పంపబడుతుంది.', 'The OTP will be sent by SMS.'),
               style: const TextStyle(fontSize: 12, color: AppColors.textMuted)),
         ],
+        if (_c.resendSecondsLeft > 0) Center(child: _resendRow()),
         const SizedBox(height: 20),
         _primaryButton(
           key: const Key('ugc-verify-send'),
           label: _t('OTP పంపండి', 'Send OTP'),
           busy: sending,
           busyLabel: _t('OTP పంపుతోంది…', 'Sending OTP…'),
-          onPressed:
-              IndianMobile.isValid(_c.mobile) && !_c.isBusy ? _sendCode : null,
+          onPressed: IndianMobile.isValid(_c.mobile) && _c.canResend
+              ? _sendCode
+              : null,
         ),
       ],
     );
@@ -366,7 +368,7 @@ class _UgcPhoneVerifyScreenState extends State<UgcPhoneVerifyScreen> {
           busyLabel: _c.busy == UgcVerifyBusy.linkingAccount
               ? _t('ఖాతాకు అనుసంధానిస్తోంది…', 'Linking to your account…')
               : _t('ధృవీకరిస్తోంది…', 'Verifying…'),
-          onPressed: _c.isBusy ? null : _submitCode,
+          onPressed: _c.canVerify ? _submitCode : null,
         ),
       ],
     );
@@ -376,7 +378,7 @@ class _UgcPhoneVerifyScreenState extends State<UgcPhoneVerifyScreen> {
     if (_c.resendSecondsLeft > 0) {
       final s = _c.resendSecondsLeft;
       return Text(
-        '${_t('మళ్లీ పంపడానికి ', 'Resend in ')}0:${s.toString().padLeft(2, '0')}',
+        '${_t('మళ్లీ పంపడానికి ', 'Resend in ')}${s ~/ 60}:${(s % 60).toString().padLeft(2, '0')}',
         style: const TextStyle(fontSize: 12.5, color: AppColors.textMuted),
       );
     }

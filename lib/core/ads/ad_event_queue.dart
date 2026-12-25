@@ -17,6 +17,8 @@ class AdEvent {
   final DateTime timestamp;
   final AdExposure? exposure;
   final String deviceId;
+  final String? sessionId;
+  final bool? authenticated;
   final Map<String, num> telemetry;
   int retryCount;
 
@@ -27,6 +29,8 @@ class AdEvent {
     DateTime? timestamp,
     this.exposure,
     this.deviceId = '',
+    this.sessionId,
+    this.authenticated,
     this.telemetry = const {},
     this.retryCount = 0,
   }) : timestamp = timestamp ?? DateTime.now();
@@ -116,6 +120,8 @@ class AdEventQueue {
         placementZone: AdPlacement.canonical(placementZone),
         exposure: exposure,
         deviceId: exposure?.deviceId ?? AppState.instance.deviceId,
+        sessionId: AppState.instance.sessionId,
+        authenticated: AppState.instance.isLoggedIn,
         telemetry: Map.unmodifiable(telemetry),
       ),
       result,
@@ -142,8 +148,11 @@ class AdEventQueue {
       while (_queue.isNotEmpty && generation == _generation) {
         final (event, result) = _queue.first;
         final exposure = event.exposure;
+        final app = AppState.instance;
         if (exposure != null &&
             (!exposure.isValidAt(DateTime.now()) ||
+                event.sessionId != app.sessionId ||
+                event.authenticated != app.isLoggedIn ||
                 isInvalid(exposure) ||
                 (_requiresImpression.contains(event.eventType) &&
                     !_accepted.containsKey((exposure.id, 'impression'))))) {
@@ -183,12 +192,17 @@ class AdEventQueue {
               ApiError.fromJson(raw is Map ? raw['errors'] : null).details;
           if (exposure != null &&
               (status == 404 ||
-                  (status == 400 &&
+                  status == 410 ||
+                  status == 409 ||
+                  (const {400, 422}.contains(status) &&
                       details is Map &&
                       details.keys.any({
                         'exposure_id',
                         'ad_id',
-                        'placement_zone'
+                        'placement_zone',
+                        'creative',
+                        'revision',
+                        'creative_revision',
                       }.contains)))) {
             _invalid[exposure.id] = exposure.expiresAt!;
             invalidation.value++;
@@ -226,11 +240,12 @@ class AdEventQueue {
   }
 
   static Duration? _retryAfter(DioException error) {
-    if (error.response?.statusCode != 429) return null;
     final raw = error.response?.headers.value('retry-after')?.trim();
     if (raw == null) return null;
     final seconds = int.tryParse(raw);
-    if (seconds != null && seconds >= 0) return Duration(seconds: seconds);
+    if (seconds != null && seconds >= 0 && seconds <= 2147483647) {
+      return Duration(seconds: seconds);
+    }
     try {
       final delay = HttpDate.parse(raw).difference(DateTime.now());
       return delay.isNegative ? Duration.zero : delay;

@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -31,7 +31,9 @@ NewsArticle _story({String id = _articleId, String kind = 'article'}) =>
     });
 
 class _Adapter implements HttpClientAdapter {
-  _Adapter(this.status);
+  _Adapter(this.status, {this.invalid, this.partial});
+  final Map<String, dynamic>? partial;
+  final List<int>? invalid;
   final List<int> status;
   final List<RequestOptions> requests = [];
 
@@ -40,9 +42,21 @@ class _Adapter implements HttpClientAdapter {
       RequestOptions o, Stream<Uint8List>? _, Future<void>? __) async {
     requests.add(o);
     final s = status.length > 1 ? status.removeAt(0) : status.first;
-    return ResponseBody.fromString(jsonEncode({'data': {}}), s, headers: {
-      Headers.contentTypeHeader: [Headers.jsonContentType],
-    });
+    return ResponseBody.fromString(
+        jsonEncode({
+          'data': partial ?? {},
+          if (s == 400 && invalid != null)
+            'errors': {
+              'details': {
+                'error_code': 'INVALID_ANALYTICS_BATCH',
+                'invalid_indexes': invalid
+              }
+            }
+        }),
+        s,
+        headers: {
+          Headers.contentTypeHeader: [Headers.jsonContentType],
+        });
   }
 
   @override
@@ -164,7 +178,69 @@ void main() {
     });
   });
 
+  test('bulk event types match the backend allowlist exactly', () {
+    expect({
+      ...AnalyticsQueue.contentEvents,
+      ...AnalyticsQueue.appEvents
+    }, {
+      'article_impression',
+      'article_open',
+      'scroll_depth',
+      'read_completion',
+      'bookmark',
+      'share',
+      'reaction',
+      'comment_created',
+      'comment_published',
+      'comment_deleted',
+      'comment_reported',
+      'comment_reply_created',
+      'notification_delivered',
+      'notification_opened',
+      'notification_dismissed',
+      'search_query',
+      'feed_refresh',
+      'recommendation_impression',
+      'recommendation_click',
+      'recommendation_dwell',
+      'ad_impression',
+      'ad_viewability',
+      'ad_click',
+      'ad_dismiss',
+      'ad_skip',
+      'ad_hide',
+      'video_start',
+      'video_progress',
+      'video_complete',
+    });
+  });
+
   group('queue delivery', () {
+    test(
+        'partial 202 quarantines only the rejected snapshot row without replay',
+        () async {
+      final adapter = _Adapter([
+        202
+      ], partial: {
+        'status': 'partially_accepted',
+        'accepted_count': 1,
+        'rejected_count': 1,
+        'invalid_indexes': [1]
+      });
+      final q = _queue(adapter);
+      await q.track('feed_refresh');
+      await q.track('search_query');
+      final rejected = q.pending.last['event_id'];
+      await q.flush();
+      await q.flush();
+      expect(adapter.requests.single.data['allow_partial'], true);
+      expect(q.pending, isEmpty);
+      final prefs = await SharedPreferences.getInstance();
+      final rows =
+          jsonDecode(prefs.getString(AnalyticsQueue.quarantineKey)!) as List;
+      expect(rows.single['event']['event_id'], rejected);
+    });
+
     test('202: sent once and removed; batches of at most 100', () async {
       final a = _Adapter([202]);
       final q = _queue(a);
@@ -181,7 +257,61 @@ void main() {
       expect(a.requests.first.path, '/api/v1/analytics/events/bulk/');
     });
 
-    test('400: the bad batch is dropped so later events still go', () async {
+    for (final reject in [false, true]) {
+      test('offline batch of 50, indexed rejection = $reject', () async {
+        SharedPreferences.setMockInitialValues({
+          'analytics_event_queue_v1': jsonEncode([
+            {'event_type': 'category_select'},
+            for (var i = 0; i < 50; i++)
+              {
+                'event_type': 'article_open',
+                'article_id': _articleId,
+                'scroll_depth': 150,
+                'submission_id': ''
+              }
+          ])
+        });
+        final adapter =
+            _Adapter([if (reject) 400, 202], invalid: [0, 1, 2, 3, 4]);
+        final q = AnalyticsQueue.forTesting(
+            Dio(BaseOptions(baseUrl: 'https://api.test'))
+              ..httpClientAdapter = adapter);
+        await Future.wait([q.flush(), q.flush()]);
+        expect(adapter.requests.length, reject ? 2 : 1);
+        final initial = adapter.requests.first.data['events'] as List;
+        expect(initial.length, 50);
+        expect(initial.map((e) => e['event_id']).toSet().length, 50);
+        expect(initial.first['scroll_depth'], 100);
+        expect(initial.first.containsKey('submission_id'), false);
+        if (reject) {
+          expect(
+              adapter.requests.last.data['events'], initial.skip(5).toList());
+        }
+        expect(q.pending, isEmpty);
+        final prefs = await SharedPreferences.getInstance();
+        expect(jsonDecode(prefs.getString(AnalyticsQueue.quarantineKey)!),
+            hasLength(reject ? 6 : 1));
+      });
+    }
+
+    test('429 and 503 cannot be bypassed by threshold or lifecycle flushes',
+        () async {
+      for (final code in [429, 503]) {
+        final adapter = _Adapter([code, 202]);
+        final q = _queue(adapter);
+        await q.track('feed_refresh');
+        await q.flush();
+        for (var i = 0; i < 25; i++) {
+          await q.track('feed_refresh');
+        }
+        q.didChangeAppLifecycleState(AppLifecycleState.resumed);
+        await q.flush();
+        expect(adapter.requests, hasLength(1));
+        expect(q.pending, hasLength(26));
+      }
+    });
+
+    test('400 without indexes is held for review without replay', () async {
       final q = _queue(_Adapter([400, 202]));
       await q.trackContent('article_open', _story());
       await q.flush();

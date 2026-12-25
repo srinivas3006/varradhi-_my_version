@@ -5,7 +5,7 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../core/feed/ugc_feed_freshness.dart';
 import '../core/navigation/auth_guard.dart';
@@ -98,7 +98,8 @@ class NotificationService {
   );
 
   Future<void> _pushChange = Future<void>.value();
-  Future<void> _accountPushChange = Future<void>.value();
+  AppLifecycleListener? _lifecycleListener;
+  Future<void>? _tokenSync;
 
   /// The reader's on/off for all notifications on this phone, with or without
   /// an account. Off removes the FCM token, because the app cannot hide a push
@@ -110,16 +111,16 @@ class NotificationService {
     // In order: off then on again must not end with the new token removed.
     _pushChange = _pushChange.then((_) => _applyPushSetting(tellBackend: true));
     if (syncAccount && AppState.instance.isLoggedIn) {
-      _accountPushChange = _accountPushChange.then((_) async {
-        final updated = await ApiService.instance
-            .updateNotificationPreferences({'enabled': enabled});
-        if (!updated) {
-          debugPrint(
-              '[Notifications] failed to sync push preference to account');
-        }
-      });
-      return Future.wait<void>([_pushChange, _accountPushChange])
-          .then<void>((_) {});
+      final accountChange = ApiService.instance
+          .updateNotificationPreferences({'enabled': enabled});
+      return Future.wait<void>([
+        _pushChange,
+        accountChange.then<void>((saved) {
+          if (!saved) {
+            debugPrint('[Notifications] Account push preference was not saved');
+          }
+        })
+      ]).then<void>((_) {});
     }
     return _pushChange;
   }
@@ -130,34 +131,81 @@ class NotificationService {
   /// identifies the device; a logged-in reader's go through [setPushEnabled].
   Future<void> _applyPushSetting({bool tellBackend = false}) async {
     if (kIsWeb) return;
-    final enabled = AppState.instance.pushNotificationsEnabled;
+    final app = AppState.instance;
+    final enabled = app.pushNotificationsEnabled;
     try {
-      final currentToken = AppState.instance.fcmToken;
-      if (!enabled &&
-          tellBackend &&
-          !AppState.instance.isLoggedIn &&
-          (currentToken?.isNotEmpty ?? false)) {
-        await ApiService.instance
-            .registerGuestDevice(fcmToken: currentToken, forCredential: true);
-      }
       final messaging = FirebaseMessaging.instance;
-      // Otherwise FCM makes itself a new token at the next start.
       await messaging.setAutoInitEnabled(enabled);
-      if (!enabled) {
-        await ApiService.instance.dropFcmToken();
+    } catch (_) {
+      if (enabled) return;
+    }
+    if (enabled != app.pushNotificationsEnabled) return;
+    if (!enabled) {
+      if (!app.isLoggedIn &&
+          (tellBackend || app.pendingGuestPushEnabled == false) &&
+          !app.notificationTokenNeedsRemoval) {
+        // Registration drops its temporary token even if the POST fails.
+        await ApiService.instance
+            .registerGuestDevice(fcmToken: app.fcmToken, forCredential: true);
+      } else if (await ApiService.instance.dropFcmToken() &&
+          app.notificationTokenNeedsRemoval) {
+        await app.setNotificationTokenNeedsRemoval(false);
+      }
+      return;
+    }
+    await _syncCurrentToken();
+    unawaited(requestPermissionAfterArticlesLoaded());
+  }
+
+  Future<void> syncAfterLogin() async {
+    final app = AppState.instance;
+    if (!app.isLoggedIn || !app.pushNotificationsEnabled) return;
+    await _tokenSync;
+    if (app.isLoggedIn) await _syncCurrentToken();
+  }
+
+  Future<void> _syncCurrentToken() {
+    if (kIsWeb) return Future.value();
+    return _tokenSync ??= _readAndSyncToken().whenComplete(() {
+      _tokenSync = null;
+    });
+  }
+
+  Future<void> _readAndSyncToken() async {
+    final app = AppState.instance;
+    final api = ApiService.instance;
+    if (app.notificationLogoutInProgress) return;
+    try {
+      if (app.notificationTokenNeedsRemoval) {
+        if (!await api.dropFcmToken()) return;
+        await app.setNotificationTokenNeedsRemoval(false);
+      }
+      if (!app.pushNotificationsEnabled) return;
+      final fetched = app.fcmToken ??
+          await FirebaseMessaging.instance
+              .getToken()
+              .timeout(const Duration(seconds: 5));
+      final token = app.fcmToken ?? fetched;
+      if (!app.pushNotificationsEnabled ||
+          app.notificationLogoutInProgress ||
+          app.notificationTokenNeedsRemoval ||
+          token == null ||
+          token.isEmpty) {
         return;
       }
-      final token =
-          await messaging.getToken().timeout(const Duration(seconds: 10));
-      if (token != null && token.isNotEmpty) {
-        AppState.instance.fcmToken = token;
-        await ApiService.instance.updateFcmToken(token);
-      }
-      // Turned on before the app ever asked for the permission.
-      unawaited(requestPermissionAfterArticlesLoaded());
-    } catch (e) {
-      debugPrint('[Notifications] applying the on/off setting failed: $e');
+      app.fcmToken = token;
+      await _registerCurrentToken(token);
+    } catch (_) {
+      if (kDebugMode) debugPrint('[Notifications] Token sync deferred');
     }
+  }
+
+  Future<void> _registerCurrentToken(String token) async {
+    final app = AppState.instance;
+    if (app.fcmToken != token || !app.pushNotificationsEnabled) return;
+    // Failed registrations are reconsidered on resume or token change.
+    // A blind timer also repeated permanent 400/403 failures.
+    await ApiService.instance.updateFcmToken(token);
   }
 
   /// Creates the channel and wires taps on locally-shown notifications.
@@ -180,8 +228,8 @@ class NotificationService {
           final data = Map<String, dynamic>.from(jsonDecode(payload) as Map);
           debugPrint('[Notifications] tap on local notification');
           unawaited(_handleTap(data));
-        } catch (e) {
-          debugPrint('[Notifications] could not parse tap payload: $e');
+        } catch (_) {
+          debugPrint('[Notifications] could not parse tap payload');
         }
       },
     );
@@ -208,8 +256,8 @@ class NotificationService {
           unawaited(_handleTap(Map<String, dynamic>.from(data)));
         }
       }
-    } catch (e) {
-      debugPrint('[Notifications] could not read launch details: $e');
+    } catch (_) {
+      debugPrint('[Notifications] could not read launch details');
     }
   }
 
@@ -272,9 +320,6 @@ class NotificationService {
     final key = dedupeKey(message);
     AppState.instance.markNotificationReadByNotificationId(
         _clean(data['notification_id']).isNotEmpty ? key : 'push_$key');
-    if (AppState.instance.isLoggedIn) {
-      unawaited(AppState.instance.fetchNotifications());
-    }
   }
 
   Future<void> _showLocalNotification(
@@ -317,6 +362,23 @@ class NotificationService {
     GlobalKey<NavigatorState>? navigatorKey,
   }) async {
     if (kIsWeb || _initialized) return;
+    unawaited(AppState.instance.retryPendingRevocations());
+    _lifecycleListener ??= AppLifecycleListener(onResume: () {
+      unawaited(AppState.instance.retryPendingRevocations());
+      if (!_initialized) {
+        unawaited(
+            initEarly(messengerKey: messengerKey, navigatorKey: navigatorKey));
+        return;
+      }
+      final app = AppState.instance;
+      if (!app.pushNotificationsEnabled &&
+          (app.pendingGuestPushEnabled == false ||
+              app.notificationTokenNeedsRemoval)) {
+        unawaited(_applyPushSetting());
+      } else if (app.pushNotificationsEnabled) {
+        unawaited(_syncCurrentToken());
+      }
+    });
     _initialized = true;
     _navigatorKey = navigatorKey;
     _messengerKey = messengerKey;
@@ -326,7 +388,12 @@ class NotificationService {
       // the whole startup budget and take the others down with it. main()
       // caps this method as a whole; these caps decide which parts still get
       // a chance when one of them stalls.
-      await Firebase.initializeApp().timeout(const Duration(seconds: 4));
+      try {
+        await Firebase.initializeApp().timeout(const Duration(seconds: 4));
+      } catch (_) {
+        _initialized = false;
+        rethrow;
+      }
       // Bounded on its own: a failure here must not skip the FCM tap
       // handlers below, or tray taps open nothing.
       try {
@@ -334,8 +401,6 @@ class NotificationService {
       } catch (e) {
         debugPrint('[Notifications] local notifications init failed: $e');
       }
-      FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
-
       final messaging = FirebaseMessaging.instance;
 
       // Tray taps are wired before the token fetch below, which can take
@@ -346,8 +411,8 @@ class NotificationService {
         if (kDebugMode) {
           debugPrint('App opened from notification');
         }
-        unawaited(_recordInInbox(message));
-        unawaited(_handleTap(Map<String, dynamic>.from(message.data)));
+        unawaited(_handleTap(Map<String, dynamic>.from(message.data),
+            message: message));
       });
 
       // Terminated: the tap launched the app. Not awaited and not timed
@@ -358,8 +423,8 @@ class NotificationService {
         if (kDebugMode) {
           debugPrint('Initial notification on launch');
         }
-        unawaited(_recordInInbox(initialMessage));
-        unawaited(_handleTap(Map<String, dynamic>.from(initialMessage.data)));
+        unawaited(_handleTap(Map<String, dynamic>.from(initialMessage.data),
+            message: initialMessage));
       }).catchError((Object e) {
         debugPrint('[Notifications] could not read initial message: $e');
       }));
@@ -369,64 +434,17 @@ class NotificationService {
       if (!AppState.instance.pushNotificationsEnabled) {
         unawaited(_applyPushSetting());
       }
-      // Acquire early FCM token so guest registration and login can send it immediately
-      try {
-        // Known to hang without network or Play Services. A missing token is
-        // recoverable — onTokenRefresh below still delivers one later.
-        final token = AppState.instance.pushNotificationsEnabled
-            ? await messaging.getToken().timeout(const Duration(seconds: 3))
-            : null;
-        if (kDebugMode) {
-          debugPrint('[Notifications] token acquired: ${token != null}');
-        }
-        if (token != null && token.isNotEmpty) {
-          AppState.instance.fcmToken = token;
-
-          // Register it the moment we have it. Storing the token locally was
-          // not enough: nothing sent it to the backend for a guest, so the
-          // device had no record to target and guests received nothing.
-          //
-          // Splash also calls registerGuestDevice, but it races this method —
-          // Firebase may not be initialised yet, getToken() throws, and that
-          // call silently returns null. Registering here is the point where
-          // the token is known to exist.
-          //
-          // updateFcmToken already picks the right contract: guest-device for
-          // a guest, token handoff for a signed-in reader.
-          unawaited(ApiService.instance.updateFcmToken(token).then((_) {
-            if (kDebugMode) {
-              debugPrint('[Notifications] token registered');
-            }
-          }).catchError((e) {
-            if (kDebugMode) {
-              debugPrint('[Notifications] token registration failed: $e');
-            }
-          }));
-        }
-      } catch (e) {
-        if (kDebugMode) {
-          debugPrint(
-              '[NotificationService] Early FCM token fetch deferred: $e');
-        }
-      }
-
-      // 1. Listen to token refreshes
+      // Install listeners before any network-dependent token acquisition.
       messaging.onTokenRefresh.listen((newToken) {
         if (!AppState.instance.pushNotificationsEnabled) return;
-        if (kDebugMode) {
-          debugPrint('[Notifications] token refreshed, re-registering');
-        }
-        AppState.instance.fcmToken = newToken;
-        ApiService.instance.updateFcmToken(newToken).then((_) {
-          if (kDebugMode) {
-            debugPrint('[Notifications] refreshed token registered');
-          }
-        }).catchError((e) {
-          if (kDebugMode) {
-            debugPrint('[Notifications] token registration failed: $e');
-          }
-        });
+        final app = AppState.instance;
+        if (app.notificationTokenNeedsRemoval || newToken.isEmpty) return;
+        app.fcmToken = newToken;
+        unawaited(_registerCurrentToken(newToken));
       });
+      if (AppState.instance.pushNotificationsEnabled) {
+        unawaited(_syncCurrentToken());
+      }
 
       // 2. Foreground notification handler (Deduplicate & show interactive banner)
       FirebaseMessaging.onMessage.listen((RemoteMessage message) {
@@ -516,51 +534,26 @@ class NotificationService {
       final messaging = FirebaseMessaging.instance;
       final currentSettings = await messaging.getNotificationSettings();
 
-      // If user has already granted or determined permission, don't re-prompt
-      if (currentSettings.authorizationStatus ==
-              AuthorizationStatus.authorized ||
-          currentSettings.authorizationStatus ==
-              AuthorizationStatus.provisional ||
-          currentSettings.authorizationStatus == AuthorizationStatus.denied) {
-        _permissionRequested = true;
-        await prefs.setBool('hasRequestedNotificationPermission', true);
-        final token = await messaging.getToken();
-        if (token != null) {
-          AppState.instance.fcmToken = token;
-          await ApiService.instance.updateFcmToken(token);
-        }
+      if (_permissionRequested || !AppState.instance.pushNotificationsEnabled) {
         return;
       }
-
       _permissionRequested = true;
-      await prefs.setBool('hasRequestedNotificationPermission', true);
-
-      await Future.delayed(const Duration(milliseconds: 1500));
-
-      final settings = await messaging.requestPermission(
-        alert: true,
-        badge: true,
-        sound: true,
-      );
-      debugPrint('[Notifications] permission: ${settings.authorizationStatus}');
-      if (settings.authorizationStatus == AuthorizationStatus.denied) {
-        debugPrint(
-            '[Notifications] DENIED — no push will arrive on this device');
-      }
-
-      final token = await messaging.getToken();
-      debugPrint('[Notifications] token after permission: ${token != null}');
-      if (token != null) {
-        AppState.instance.fcmToken = token;
-        try {
-          await ApiService.instance.updateFcmToken(token);
-          debugPrint('[Notifications] token registered with backend');
-        } catch (e) {
-          debugPrint('[Notifications] backend registration FAILED: $e');
+      if (currentSettings.authorizationStatus !=
+              AuthorizationStatus.authorized &&
+          currentSettings.authorizationStatus !=
+              AuthorizationStatus.provisional) {
+        await Future.delayed(const Duration(milliseconds: 1500));
+        if (!AppState.instance.pushNotificationsEnabled) {
+          _permissionRequested = false;
+          return;
         }
+        await messaging.requestPermission(
+            alert: true, badge: true, sound: true);
       }
-    } catch (e) {
-      debugPrint('NotificationService deferred permission error: $e');
+      await prefs.setBool('hasRequestedNotificationPermission', true);
+    } catch (_) {
+      _permissionRequested = false;
+      if (kDebugMode) debugPrint('[Notifications] Permission check failed');
     }
   }
 
@@ -574,13 +567,15 @@ class NotificationService {
 
   /// Called after user logout to re-register the device as a guest device.
   Future<void> registerAsGuest() async {
-    // With no token yet, registerGuestDevice gets one: a device missing from
-    // the backend's sessions cannot receive pushes.
-    await ApiService.instance.registerGuestDevice(
-      deviceId: AppState.instance.deviceId,
-      fcmToken: AppState.instance.fcmToken,
-      installationSecret: AppState.instance.installationSecret,
-    );
+    final app = AppState.instance;
+    if (app.isLoggedIn) return;
+    if (app.pushNotificationsEnabled) {
+      await _tokenSync;
+      if (!app.isLoggedIn) await _syncCurrentToken();
+    } else if (app.notificationTokenNeedsRemoval ||
+        app.pendingGuestPushEnabled == false) {
+      await _applyPushSetting();
+    }
   }
 
   /// Entry point for parsing and dispatching notification payloads.
@@ -608,12 +603,14 @@ class NotificationService {
   /// notification, in-app banner — comes through here, so one
   /// notification_id opens its content once. Before Home is ready the
   /// target is held by [NotificationNavigationGate].
-  Future<void> _handleTap(Map<String, dynamic> data) async {
+  Future<void> _handleTap(Map<String, dynamic> data,
+      {RemoteMessage? message}) async {
     if (!await claimNotificationTap(data)) {
       debugPrint('[NotificationService] notification already opened, '
           'ignoring tap');
       return;
     }
+    if (message != null) unawaited(_recordInInbox(message));
     await handleNotificationPayload(data);
   }
 
@@ -672,7 +669,7 @@ class NotificationService {
   static NotificationTarget targetForTap(Map<String, dynamic> data) {
     final target = NotificationDeepLinkResolver.resolveFromPayload(data);
     if (target.type != NotificationTargetType.unknown) return target;
-    debugPrint('[NotificationService] Unroutable payload, opening Home: $data');
+    debugPrint('[NotificationService] Unroutable payload, opening Home');
     return NotificationTarget.screen(
       screenName: 'home',
       notificationId: data['notification_id']?.toString(),
@@ -1191,7 +1188,7 @@ class NotificationService {
   /// up in the first page of Shorts and of videos — never by paging on
   /// indefinitely. If it is not there the reader still lands in Reels, told
   /// that particular video could not be found.
-  // TODO(backend): switch to GET /api/v1/videos/{id}/ once it exists.
+  /// Use the bounded lookup until GET /api/v1/videos/{id}/ is available.
   Future<void> _openVideo(BuildContext navContext, String? videoId) async {
     _showLoadingIndicator(navContext);
     final videos = <VideoItem>[];

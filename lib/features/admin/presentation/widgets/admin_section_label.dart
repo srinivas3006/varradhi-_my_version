@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../theme/admin_colors.dart';
 
 /// 11px/700-weight/0.8-letterspacing colored section label, reused by

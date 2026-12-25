@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../../theme/admin_colors.dart';
 
 /// Human label for a bulk action wire value, as sent by [AdminBulkActionBar].

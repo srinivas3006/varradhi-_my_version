@@ -1,5 +1,6 @@
 import 'package:dio/dio.dart';
 import 'app_exception.dart';
+import '../network/retry_after.dart';
 
 /// Every UGC verification / submission failure the backend documents, plus
 /// the transport failures around them. The UI decides what to do from the
@@ -36,6 +37,9 @@ enum UgcErrorKind {
 
   /// Wrong / expired backend SMS OTP (fallback flow).
   invalidOtp,
+  expiredOtp,
+  usedOtp,
+  otpUnavailable,
 
   /// Backend session is gone; the user must log in again.
   sessionExpired,
@@ -64,6 +68,21 @@ enum UgcErrorKind {
 
 class UgcApiError extends AppException {
   final UgcErrorKind kind;
+  Duration? get cooldown {
+    final source = technicalDetails;
+    if (source is! DioException) return null;
+    final header = retryAfter(source.response);
+    if (header != null) return header;
+    final body = source.response?.data;
+    final errors = body is Map ? body['errors'] : null;
+    final details = errors is Map ? errors['details'] : null;
+    if (details is! Map) return null;
+    final seconds = int.tryParse((details['retry_after'] ??
+            details['retry_after_seconds'] ??
+            details['cooldown_seconds'])
+        .toString());
+    return seconds != null && seconds > 0 ? Duration(seconds: seconds) : null;
+  }
 
   UgcApiError(this.kind, String message, [int? statusCode, dynamic details])
       : super(message, statusCode, details);
@@ -94,18 +113,96 @@ class UgcApiError extends AppException {
         return UgcApiError(UgcErrorKind.cancelled, 'Request cancelled.');
       }
       status = error.response?.statusCode;
-      backendMessage = _extractMessage(error.response?.data);
+      final body = error.response?.data;
+      backendMessage = _extractMessage(body);
+      final errors = body is Map ? body['errors'] : null;
+      final details = errors is Map ? errors['details'] : null;
+      final code = details is Map ? details['error_code']?.toString() : null;
+      final headline =
+          errors is Map ? errors['message']?.toString().trim() : null;
+      final msg = headline != null &&
+              headline.isNotEmpty &&
+              headline != 'An error occurred.'
+          ? headline
+          : backendMessage;
+      final usable =
+          msg != null && msg.trim().isNotEmpty && msg != 'An error occurred.';
+      final otp = error.requestOptions.path.endsWith('-otp/') ||
+          (code?.startsWith('OTP_') ?? false);
+      if (status == 429 || code == 'OTP_RATE_LIMITED') {
+        return UgcApiError(
+            UgcErrorKind.rateLimited,
+            otp
+                ? 'Please wait before requesting another OTP.'
+                : 'Too many requests. Please try again later.',
+            status,
+            error);
+      }
+      if (code == 'OTP_UNAVAILABLE' || (otp && status == 503)) {
+        return UgcApiError(
+            UgcErrorKind.otpUnavailable,
+            'OTP service is temporarily unavailable. Please try again later.',
+            status,
+            error);
+      }
+      if (code == 'OTP_VERIFICATION_FAILED' ||
+          code == 'OTP_EXPIRED' ||
+          code == 'OTP_ALREADY_USED') {
+        final reason = '${msg ?? ''} ${details is Map ? details['detail'] : ''}'
+            .toLowerCase();
+        final expired = code == 'OTP_EXPIRED' || reason.contains('expired');
+        final used = code == 'OTP_ALREADY_USED' ||
+            reason.contains('already used') ||
+            reason.contains('already been used');
+        return UgcApiError(
+            expired
+                ? UgcErrorKind.expiredOtp
+                : used
+                    ? UgcErrorKind.usedOtp
+                    : UgcErrorKind.invalidOtp,
+            usable
+                ? msg
+                : expired
+                    ? 'Your OTP has expired. Request a new OTP.'
+                    : used
+                        ? 'This OTP has already been used. Request a new OTP.'
+                        : 'Invalid OTP. Please try again.',
+            status,
+            error);
+      }
+      if (code == 'MOBILE_VERIFICATION_REQUIRED' || code == 'MOBILE_MISMATCH') {
+        return UgcApiError(
+            code == 'MOBILE_MISMATCH'
+                ? UgcErrorKind.mobileMismatch
+                : UgcErrorKind.mobileNotVerified,
+            msg ?? 'Verify your mobile number.',
+            status,
+            error);
+      }
+      final fallback = const {
+        'SUBMISSION_INVALID': 'Check the news details and try again.',
+        'UPLOAD_RESTRICTED': 'Uploads are restricted for this account.',
+        'MEDIA_LIMIT_EXCEEDED': 'Select fewer media files and try again.',
+        'MEDIA_TYPE_INVALID': 'Select a supported image or video.',
+        'MEDIA_VALIDATION_FAILED': 'Check your media files and try again.',
+      }[code];
+      if (fallback != null) {
+        final action =
+            code == 'MEDIA_LIMIT_EXCEEDED' || code == 'MEDIA_TYPE_INVALID';
+        return UgcApiError(UgcErrorKind.unknown,
+            action || !usable ? fallback : msg, status, error);
+      }
       if (error.error is AppException) appError = error.error as AppException;
       if (appError == null) {
         switch (error.type) {
           case DioExceptionType.connectionTimeout:
           case DioExceptionType.sendTimeout:
           case DioExceptionType.receiveTimeout:
-            return UgcApiError(UgcErrorKind.network,
-                TimeoutException().message, null, error.message);
+            return UgcApiError(UgcErrorKind.network, TimeoutException().message,
+                null, error.message);
           case DioExceptionType.connectionError:
-            return UgcApiError(UgcErrorKind.network,
-                NetworkException().message, null, error.message);
+            return UgcApiError(UgcErrorKind.network, NetworkException().message,
+                null, error.message);
           default:
             break;
         }
@@ -123,7 +220,7 @@ class UgcApiError extends AppException {
       }
     }
 
-    final message = backendMessage ?? error.toString();
+    final message = backendMessage ?? 'Something went wrong. Please try again.';
     return UgcApiError(classify(message, status), message, status, error);
   }
 
@@ -143,8 +240,7 @@ class UgcApiError extends AppException {
     }
     // "Only Indian mobile numbers are supported." (current) and the older
     // "... does not contain a verified Indian phone number.".
-    if (m.contains('verified indian phone') ||
-        m.contains('indian mobile')) {
+    if (m.contains('verified indian phone') || m.contains('indian mobile')) {
       return UgcErrorKind.nonIndianPhone;
     }
     // "Firebase token has no verified phone number." (current) and the
@@ -165,6 +261,12 @@ class UgcApiError extends AppException {
     }
     if (m.contains('uploader is blocked') || m.contains('user is blocked')) {
       return UgcErrorKind.uploaderBlocked;
+    }
+    if (m.contains('otp') && m.contains('expired')) {
+      return UgcErrorKind.expiredOtp;
+    }
+    if (m.contains('otp') && m.contains('already') && m.contains('used')) {
+      return UgcErrorKind.usedOtp;
     }
     if (m.contains('otp')) {
       return UgcErrorKind.invalidOtp;
@@ -213,7 +315,16 @@ class UgcApiError extends AppException {
   /// carry other things (`errors` = per-file, `detail`, `message`, `code`).
   static List<String> fieldErrors(dynamic details) {
     if (details is! Map) return const [];
-    const skip = {'errors', 'detail', 'message', 'code'};
+    const skip = {
+      'errors',
+      'detail',
+      'message',
+      'code',
+      'error_code',
+      'retry_after',
+      'retry_after_seconds',
+      'cooldown_seconds'
+    };
     String first(dynamic v) {
       if (v is List) return v.isEmpty ? '' : first(v.first);
       if (v is Map) return v.isEmpty ? '' : first(v.values.first);
@@ -234,9 +345,7 @@ class UgcApiError extends AppException {
   /// `location_lat` → "Location lat".
   static String _fieldLabel(String key) {
     final words = key.replaceAll('_', ' ').trim();
-    return words.isEmpty
-        ? key
-        : words[0].toUpperCase() + words.substring(1);
+    return words.isEmpty ? key : words[0].toUpperCase() + words.substring(1);
   }
 
   /// Per-file reasons from `errors.details.errors`, one line each, e.g.

@@ -81,7 +81,7 @@ class AppNotification {
     }
 
     return AppNotification(
-      id: json['id']?.toString() ?? json['notification_id']?.toString() ?? '',
+      id: _clean(json['id']) ?? '',
       notificationId: json['notification_id']?.toString(),
       title: json['title']?.toString() ?? '',
       message: (json['body'] ?? json['message'])?.toString() ?? '',

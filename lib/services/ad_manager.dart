@@ -314,7 +314,8 @@ class AdManager extends ChangeNotifier {
     }
     final now = DateTime.now();
     _openedDestinations.removeWhere((_, expiry) => !expiry.isAfter(now));
-    if (!canDisplay(ad) ||
+    if ((ad.isThreeD && ad.webDestination == null) ||
+        !canDisplay(ad) ||
         _openedDestinations.containsKey(exposure.id) ||
         !_clicksInFlight.add(exposure.id)) {
       return '';

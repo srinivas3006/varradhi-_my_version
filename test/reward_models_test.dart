@@ -40,8 +40,7 @@ void main() {
       });
       expect(r.parsedStatus, RedeemStatus.rejected);
       expect(r.adminNotes, 'Wrong UPI ID');
-      expect(
-          RewardPayout.fromJson({'status': 'approved'}).parsedStatus,
+      expect(RewardPayout.fromJson({'status': 'approved'}).parsedStatus,
           RedeemStatus.processing);
     });
   });
@@ -59,6 +58,18 @@ void main() {
       expect(t.isCredit, isTrue);
       expect(t.title, 'Road repaired');
       expect(t.amountFor(1), 10);
+    });
+
+    test('a growth bonus in the UGC ledger remains an earned credit', () {
+      final entry = RewardTransaction.fromJson({
+        'transaction_type': 'EARNED',
+        'source_app': 'ugc',
+        'coins': 5,
+        'metadata': {'reason': 'Growth bonus'},
+      });
+      expect(entry.note, 'Growth bonus');
+      expect(entry.isCredit, isTrue);
+      expect(entry.coins, 5);
     });
 
     test('locked / redeemed / negative lines are debits', () {

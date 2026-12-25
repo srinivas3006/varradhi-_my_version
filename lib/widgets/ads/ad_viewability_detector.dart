@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:visibility_detector/visibility_detector.dart';
 import '../../core/ads/ad_event_queue.dart';
@@ -33,6 +33,8 @@ class AdViewabilityDetector extends StatefulWidget {
   final Duration impressionDwell;
   final Duration viewabilityDwell;
   final VideoPlaybackController? playback;
+  final ValueChanged<bool>? onForegroundVisibilityChanged;
+  final VoidCallback? onOfferUnavailable;
 
   const AdViewabilityDetector({
     super.key,
@@ -45,7 +47,21 @@ class AdViewabilityDetector extends StatefulWidget {
     this.impressionDwell = const Duration(seconds: 1),
     this.viewabilityDwell = const Duration(seconds: 1),
     this.playback,
+    this.onForegroundVisibilityChanged,
+    this.onOfferUnavailable,
   });
+
+  static Widget paintedCreative(BuildContext context, AdExposure exposure,
+      {required Widget child}) {
+    final media = context.dependOnInheritedWidgetOfExactType<_AdMedia>();
+    return media == null
+        ? child
+        : _PaintedCreative(
+            key: ValueKey((exposure.id, exposure.revision)),
+            onPaint: () => media.painted(exposure),
+            child: child,
+          );
+  }
 
   /// CachedNetworkImage invokes this builder only for a decoded creative.
   static Widget Function(BuildContext, ImageProvider)? imageBuilder(
@@ -56,16 +72,9 @@ class AdViewabilityDetector extends StatefulWidget {
           image: provider,
           fit: BoxFit.cover,
           frameBuilder: (context, child, frame, synchronous) {
-            final media =
-                context.dependOnInheritedWidgetOfExactType<_AdMedia>();
-            if (frame != null && media != null) {
-              return _PaintedCreative(
-                key: ValueKey(exposure.id),
-                onPaint: () => media.painted(exposure.id),
-                child: child,
-              );
-            }
-            return child;
+            return frame == null
+                ? child
+                : paintedCreative(context, exposure, child: child);
           },
         );
   }
@@ -93,6 +102,7 @@ class _AdViewabilityDetectorState extends State<AdViewabilityDetector>
   final _clock = Stopwatch()..start();
   bool _scopeActive = true;
   bool _foreground = true;
+  bool _lastForegroundVisible = false;
   String get _exposure => widget.exposureKey ?? _instanceExposure;
 
   @override
@@ -138,6 +148,9 @@ class _AdViewabilityDetectorState extends State<AdViewabilityDetector>
     if (oldWidget.ad.id != widget.ad.id ||
         oldWidget.exposureKey != widget.exposureKey ||
         oldWidget.ad.exposure?.id != widget.ad.exposure?.id ||
+        oldWidget.ad.exposure?.revision != widget.ad.exposure?.revision ||
+        oldWidget.ad.faces != widget.ad.faces ||
+        oldWidget.ad.imageUrl != widget.ad.imageUrl ||
         oldWidget.placementZone != widget.placementZone) {
       _cancelTimers();
       _impressionFired = false;
@@ -183,7 +196,7 @@ class _AdViewabilityDetectorState extends State<AdViewabilityDetector>
     if (playback == null || video == null) return;
     final events = video.sample(playback.value, _clock.elapsedMilliseconds,
         eligible: _foregroundVisible);
-    if (events.contains('video_start')) _painted(widget.ad.exposure!.id);
+    if (events.contains('video_start')) _painted(widget.ad.exposure!);
     for (final event in events) {
       AdManager.instance.recordVideoEvent(
           widget.ad, widget.placementZone, event, video.telemetry);
@@ -214,6 +227,7 @@ class _AdViewabilityDetectorState extends State<AdViewabilityDetector>
   void _scheduleExpiry() {
     _expiryTimer?.cancel();
     _available = AdManager.instance.canDisplay(widget.ad);
+    if (!_available) _notifyOfferUnavailable();
     final expires = widget.ad.exposure?.expiresAt;
     if (expires == null || !_available) return;
     final end = widget.ad.endsAt;
@@ -225,12 +239,27 @@ class _AdViewabilityDetectorState extends State<AdViewabilityDetector>
   void _availabilityChanged() {
     if (!mounted || widget.ad.exposure == null) return;
     final available = AdManager.instance.canDisplay(widget.ad);
-    if (_available && !available) setState(() => _available = false);
+    if (_available && !available) {
+      setState(() => _available = false);
+      _notifyOfferUnavailable();
+    }
     _syncTimers();
   }
 
-  void _painted(String exposureId) {
-    if (!mounted || widget.ad.exposure?.id != exposureId || _mediaPainted) {
+  void _notifyOfferUnavailable() {
+    final offer = widget.ad;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && identical(offer, widget.ad) && !_available) {
+        widget.onOfferUnavailable?.call();
+      }
+    });
+  }
+
+  void _painted(AdExposure exposure) {
+    if (!mounted ||
+        widget.ad.exposure?.id != exposure.id ||
+        widget.ad.exposure?.revision != exposure.revision ||
+        _mediaPainted) {
       return;
     }
     _mediaPainted = true;
@@ -249,6 +278,11 @@ class _AdViewabilityDetectorState extends State<AdViewabilityDetector>
       mounted && widget.active && _scopeActive && _visible && _foreground;
 
   void _syncTimers() {
+    final visibility = _foregroundVisible;
+    if (visibility != _lastForegroundVisible) {
+      _lastForegroundVisible = visibility;
+      widget.onForegroundVisibilityChanged?.call(visibility);
+    }
     if (widget.ad.exposure != null) {
       if (!_foregroundVisible) _video?.interrupt();
       _trackExposure();
@@ -298,6 +332,12 @@ class _AdViewabilityDetectorState extends State<AdViewabilityDetector>
     }
     _qualifying = Stopwatch()..start();
     _viewabilityTimer = Timer(const Duration(seconds: 1), () {
+      if (!_foregroundVisible ||
+          !_mediaPainted ||
+          !AdManager.instance.canDisplay(widget.ad)) {
+        _cancelTimers();
+        return;
+      }
       final elapsed = _qualifying?.elapsedMilliseconds ?? 0;
       _viewabilityFired = true;
       AdManager.instance.recordViewability(widget.ad,
@@ -328,6 +368,7 @@ class _AdViewabilityDetectorState extends State<AdViewabilityDetector>
               key: ValueKey(
                   'ad_${widget.ad.id}_${widget.placementZone}_${_exposure}_$_instanceExposure'),
               onVisibilityChanged: (info) {
+                if (!mounted) return;
                 _visibleFraction = info.visibleFraction;
                 _visible = info.visibleFraction >= widget.minVisibilityFraction;
                 _syncTimers();
@@ -340,7 +381,7 @@ class _AdViewabilityDetectorState extends State<AdViewabilityDetector>
 
 class _AdMedia extends InheritedWidget {
   const _AdMedia({required this.painted, required super.child});
-  final ValueChanged<String> painted;
+  final ValueChanged<AdExposure> painted;
 
   @override
   bool updateShouldNotify(_AdMedia oldWidget) => false;

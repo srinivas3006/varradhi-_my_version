@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import '../repositories/ad_repository.dart';
 import '../core/ads/ad_placement.dart';
 import 'dart:io' show File, Platform;
@@ -6,6 +7,7 @@ import 'package:flutter/foundation.dart'
     show debugPrint, kDebugMode, kIsWeb, visibleForTesting;
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:dio/dio.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import '../models/api_response.dart';
 import '../models/news_article.dart';
 import '../models/saved_item.dart';
@@ -22,6 +24,7 @@ import '../models/ad_banner.dart';
 import '../models/reporter_post.dart';
 import '../models/poll.dart';
 import '../models/app_notification.dart';
+import '../models/notification_preference_write.dart';
 import '../models/account_deletion_request.dart';
 import 'dio_client.dart';
 import 'location_service.dart';
@@ -29,6 +32,7 @@ import 'poll_context.dart';
 import '../state/app_state.dart';
 import '../core/utils/date_parser.dart';
 import '../core/errors/app_exception.dart';
+import '../core/network/retry_after.dart';
 
 class ApiService {
   ApiService._internal();
@@ -64,6 +68,21 @@ class ApiService {
     return null;
   }
 
+  Future<PackageInfo?> _installedPackage() async {
+    try {
+      final info = await PackageInfo.fromPlatform();
+      if (info.version.trim().isNotEmpty &&
+          info.buildNumber.trim().isNotEmpty &&
+          info.packageName.trim().isNotEmpty) {
+        return info;
+      }
+    } catch (_) {}
+    if (kDebugMode) {
+      debugPrint('[ApiService] Installed package metadata unavailable');
+    }
+    return null;
+  }
+
   // --- Auth ---
   Future<Map<String, dynamic>> login(String email, String password,
       {String? fcmToken}) async {
@@ -83,26 +102,24 @@ class ApiService {
       }
     }
 
-    // 2. No installation credential on this phone: obtain one before logging
-    // in (guest registration, or a fresh installation if this device is
-    // already registered and its credential was lost).
+    // Recover credentials with the same installation identity.
     if (AppState.instance.installationSecret == null ||
         AppState.instance.installationSecret!.isEmpty) {
       try {
         token = await recoverInstallation(token);
-      } catch (e) {
-        debugPrint(
-            '[ApiService] Pre-login guest registration attempt failed: $e');
+      } catch (_) {
+        debugPrint('[ApiService] Pre-login guest registration attempt failed');
       }
     }
 
+    final info = await _installedPackage();
     Map<String, dynamic> buildPayload() => {
           'email': email,
           'password': password,
           'device_id': AppState.instance.deviceId,
           'device_name': 'Mobile Device',
           'device_type': deviceType,
-          'app_version': '1.0.0',
+          if (info != null) 'app_version': info.version,
           if (AppState.instance.pushNotificationsEnabled &&
               token != null &&
               token.isNotEmpty)
@@ -128,18 +145,11 @@ class ApiService {
             '[ApiService] Login failed: status=${dioErr.response?.statusCode}, type=${dioErr.type}');
       }
 
-      // A 403 here means the backend holds an installation_secret for this
-      // device_id that this client no longer has. Without the retry below the
-      // reader is locked out permanently with no way to recover: fresh
-      // device_id, re-register as a guest to obtain a matching secret, retry
-      // once. Restored after the merge dropped it — covered by
-      // "login self-heals on 403" in production_reliability_test.
-      final respStr = dioErr.response?.data?.toString() ?? '';
-      final isInstallationError = dioErr.response?.statusCode == 403 ||
-          respStr.toLowerCase().contains('installation');
-
-      if (isInstallationError) {
+      if (_isInstallationRejection(dioErr)) {
+        final before = AppState.instance.installationSecret;
+        if (before == null || before.isEmpty) rethrow;
         token = await recoverInstallation(token);
+        if (AppState.instance.installationSecret == before) rethrow;
 
         final retryResponse =
             await _dio.post('/api/v1/auth/login/', data: buildPayload());
@@ -155,49 +165,41 @@ class ApiService {
     }
   }
 
-  /// Gets this phone a valid installation credential, and returns the FCM
-  /// token now in use.
-  ///
-  /// First the same device re-registers as a guest. If the backend refuses
-  /// (it already knows this device_id and the credential on the phone was
-  /// lost — "Installation credential required."), the phone starts a fresh
-  /// installation: a new device_id and a new FCM token (the backend will
-  /// not take the old token under a new id), then registers again. Without
-  /// this step that reader could never log in on this phone again.
-  @visibleForTesting
   Future<String?> recoverInstallation(String? token) async {
-    final first =
-        await registerGuestDevice(fcmToken: token, forCredential: true);
-    final secret = AppState.instance.installationSecret;
-    if (first != null && secret != null && secret.isNotEmpty) return token;
-
-    debugPrint('[ApiService] Installation credential lost: '
-        'starting a fresh installation');
-    await AppState.instance.startNewInstallation();
-    final fresh = await _freshFcmToken() ?? token;
-    await registerGuestDevice(fcmToken: fresh, forCredential: true);
-    return fresh;
+    final app = AppState.instance;
+    final stored = await app.storedInstallationSecret();
+    if (stored != null && stored != app.installationSecret) {
+      await app.setInstallationSecret(stored);
+      return token;
+    }
+    await _registerGuestDevice(
+        fcmToken: token, forCredential: true, reportCredentialRejection: true);
+    return app.fcmToken ?? token;
   }
 
-  /// A new FCM token (the old one deleted). Replaceable in tests.
+  String? _registrationCode(DioException error) {
+    final body = error.response?.data;
+    final errors = body is Map ? body['errors'] : null;
+    final details = errors is Map ? errors['details'] : null;
+    return details is Map ? details['error_code']?.toString() : null;
+  }
+
+  bool _isInstallationRejection(DioException error) =>
+      error.response?.statusCode == 403 &&
+      (error.response?.data.toString().toLowerCase().contains('installation') ??
+          false);
+
   @visibleForTesting
   static Future<String?> Function()? fcmTokenRefresher;
 
   Future<String?> _freshFcmToken() async {
-    final refresher = fcmTokenRefresher;
-    if (refresher != null) return refresher();
+    if (fcmTokenRefresher != null) return fcmTokenRefresher!();
     if (kIsWeb) return null;
     try {
-      await FirebaseMessaging.instance
-          .deleteToken()
-          .timeout(const Duration(seconds: 10));
-      final t = await FirebaseMessaging.instance
-          .getToken()
-          .timeout(const Duration(seconds: 10));
-      if (t != null && t.isNotEmpty) AppState.instance.fcmToken = t;
-      return t;
-    } catch (e) {
-      debugPrint('[ApiService] Could not get a fresh FCM token: $e');
+      final messaging = FirebaseMessaging.instance;
+      await messaging.deleteToken().timeout(const Duration(seconds: 10));
+      return await messaging.getToken().timeout(const Duration(seconds: 10));
+    } catch (_) {
       return null;
     }
   }
@@ -208,171 +210,460 @@ class ApiService {
 
   /// Removes this phone's FCM token: with notifications off nothing can reach
   /// it, including the pushes Android shows by itself while the app is closed.
-  Future<void> dropFcmToken() async {
+  Future<bool> dropFcmToken() async {
     AppState.instance.fcmToken = null;
     final dropper = fcmTokenDropper;
-    if (dropper != null) return dropper();
-    if (kIsWeb) return;
+    if (dropper != null) {
+      await dropper();
+      return true;
+    }
+    if (kIsWeb) return true;
     try {
       await FirebaseMessaging.instance
           .deleteToken()
           .timeout(const Duration(seconds: 10));
-    } catch (e) {
-      // Tried again at the next app start.
-      debugPrint('[ApiService] Could not remove the FCM token: $e');
+      return true;
+    } catch (_) {
+      debugPrint('[ApiService] Could not remove the FCM token');
+      return false;
     }
   }
 
-  /// 1. APK Guest Notification Flow: POST /api/v1/notifications/guest-device/
-  ///
-  /// With notifications off, a device that already has its installation
-  /// credential does not register. Registration needs an FCM token, so when
-  /// the credential is what is missing ([forCredential], or none on the
-  /// phone) it still goes ahead, and the token is removed again afterwards.
+  static final _sessionUuid = RegExp(
+      r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$');
+  Timer? _registrationRetry;
+  DateTime? _registrationDeadline;
+  String? _retryToken;
+  int _registrationFailures = 0;
+  bool _registrationDelayed(String token) =>
+      _retryToken == token &&
+      (_registrationDeadline?.isAfter(DateTime.now()) ?? false);
+
+  void _resetRetry() {
+    _registrationRetry?.cancel();
+    _registrationDeadline = null;
+    _registrationFailures = 0;
+    _retryToken = null;
+  }
+
+  void _deferRegistration(DioException e, String token) {
+    final app = AppState.instance;
+    final status = e.response?.statusCode;
+    if (e.type == DioExceptionType.cancel ||
+        !app.pushNotificationsEnabled ||
+        app.fcmToken != token ||
+        app.notificationLogoutInProgress ||
+        (status != null && status != 429 && status < 500)) {
+      return;
+    }
+    if (_retryToken != token) _resetRetry();
+    final epoch = app.authEpoch;
+    final delay = retryAfter(e.response) ??
+        (status == 429
+            ? const Duration(minutes: 1)
+            : Duration(seconds: 5 << _registrationFailures.clamp(0, 5)));
+    _retryToken = token;
+    _registrationDeadline = DateTime.now().add(delay);
+    _registrationRetry?.cancel();
+    if (++_registrationFailures > 3) return;
+    _registrationRetry = Timer(delay, () {
+      if (epoch == app.authEpoch &&
+          app.fcmToken == token &&
+          _retryToken == token) {
+        unawaited(updateFcmToken(token));
+      }
+    });
+  }
+
+  Future<void> _registrationTail = Future<void>.value();
+  String? _registeredGuest;
+  String? _registeredGuestSecret;
+  ({
+    String device,
+    String? session,
+    String token,
+    String? secret,
+    String? user
+  })? _registeredAccount;
+  Map<String, dynamic>? _guestResponse;
+  Map<String, dynamic>? _accountResponse;
+
+  Future<T> _queueRegistration<T>(Future<T> Function() send) {
+    final result = _registrationTail.then((_) => send());
+    _registrationTail = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  /// POST /api/v1/notifications/guest-device/
   Future<Map<String, dynamic>?> registerGuestDevice({
     String? deviceId,
     String? fcmToken,
     String? installationSecret,
     bool forCredential = false,
-  }) async {
-    if (AppState.instance.pushNotificationsEnabled) {
-      return _postGuestDevice(deviceId, fcmToken, installationSecret);
-    }
-    final secret = installationSecret ?? AppState.instance.installationSecret;
-    if (!forCredential && secret != null && secret.isNotEmpty) return null;
-    try {
-      return await _postGuestDevice(deviceId, fcmToken, installationSecret);
-    } finally {
-      await dropFcmToken();
-    }
-  }
+  }) =>
+      _registerGuestDevice(
+        deviceId: deviceId,
+        fcmToken: fcmToken,
+        installationSecret: installationSecret,
+        forCredential: forCredential,
+      );
 
-  Future<Map<String, dynamic>?> _postGuestDevice(
+  Future<Map<String, dynamic>?> _registerGuestDevice({
     String? deviceId,
     String? fcmToken,
     String? installationSecret,
-  ) async {
-    final devId = deviceId ?? AppState.instance.deviceId;
-    var token = fcmToken ?? AppState.instance.fcmToken;
-    final secret = installationSecret ?? AppState.instance.installationSecret;
-
-    if (token == null || token.isEmpty) {
-      if (!kIsWeb) {
-        try {
-          token = await FirebaseMessaging.instance.getToken();
-          if (token != null && token.isNotEmpty) {
-            AppState.instance.fcmToken = token;
-          }
-        } catch (_) {}
+    bool forCredential = false,
+    bool reportCredentialRejection = false,
+  }) {
+    final app = AppState.instance;
+    final device = deviceId ?? app.deviceId;
+    final account = app.isLoggedIn;
+    final session = app.sessionId;
+    final queuedToken = app.fcmToken;
+    final force = forCredential &&
+        ((app.installationSecret ?? installationSecret)?.isNotEmpty ?? false);
+    return _queueRegistration(() async {
+      if (device.isEmpty ||
+          app.deviceId != device ||
+          app.isLoggedIn != account ||
+          app.sessionId != session ||
+          app.notificationLogoutInProgress ||
+          app.notificationTokenNeedsRemoval) {
+        return null;
       }
+      final secret = app.installationSecret ?? installationSecret;
+      final token = app.fcmToken != queuedToken ? app.fcmToken : fcmToken;
+      if (app.pushNotificationsEnabled) {
+        return _postGuestDevice(device, token, secret,
+            force: force, reportCredentialRejection: reportCredentialRejection);
+      }
+      if (!forCredential && (secret?.isNotEmpty ?? false)) return null;
+      try {
+        return await _postGuestDevice(device, token, secret,
+            force: force, reportCredentialRejection: reportCredentialRejection);
+      } finally {
+        if (!app.pushNotificationsEnabled && app.deviceId == device) {
+          await dropFcmToken();
+        }
+      }
+    });
+  }
+
+  Future<Map<String, dynamic>?> _postGuestDevice(
+    String device,
+    String? requestedToken,
+    String? secret, {
+    bool force = false,
+    bool recovery = true,
+    bool reportCredentialRejection = false,
+  }) async {
+    final app = AppState.instance;
+    final account = app.isLoggedIn;
+    final session = app.sessionId;
+    final previousToken = app.fcmToken;
+    final info = await _installedPackage();
+    if (info == null) return null;
+    var token = app.fcmToken != previousToken
+        ? app.fcmToken
+        : requestedToken ?? app.fcmToken;
+    if ((token?.isEmpty ?? true) && !kIsWeb) {
+      try {
+        final fetched = await FirebaseMessaging.instance
+            .getToken()
+            .timeout(const Duration(seconds: 5));
+        token = app.fcmToken ?? fetched;
+      } catch (_) {}
+    }
+    if (token == null ||
+        token.trim().isEmpty ||
+        app.deviceId != device ||
+        app.isLoggedIn != account ||
+        app.sessionId != session ||
+        app.notificationLogoutInProgress ||
+        app.notificationTokenNeedsRemoval) {
+      return null;
+    }
+    if (_registrationDelayed(token)) return null;
+    app.fcmToken = token;
+    final place = app.feedPlace;
+    final language = app.contentLanguage;
+    final enabled = app.pushNotificationsEnabled;
+    final pendingEnabled = account ? null : app.pendingGuestPushEnabled;
+    final pendingLanguage = account ? null : app.pendingGuestPushLanguage;
+    final preferences = account
+        ? <String, dynamic>{}
+        : NotificationPreferenceWrite.serialize({
+            if (!enabled || pendingEnabled != null) 'enabled': enabled,
+            if ((secret?.isEmpty ?? true) && language != null)
+              'content_language': language,
+            if (pendingLanguage != null) 'content_language': pendingLanguage,
+          });
+    final fields = {
+      'device_id': device,
+      'device_name': 'Mobile Device',
+      'device_type': deviceType,
+      'app_version': info.version,
+      'fcm_token': token,
+      if (place.state.isNotEmpty) 'state': place.state,
+      if (place.district.isNotEmpty) 'district': place.district,
+      if (app.feedCity.isNotEmpty) 'city': app.feedCity,
+      if (place.subdistrict.isNotEmpty) 'subdistrict': place.subdistrict,
+      if (place.village.isNotEmpty) 'village': place.village,
+    };
+    final signature = jsonEncode(fields);
+    if (!force &&
+        pendingEnabled == null &&
+        pendingLanguage == null &&
+        _registeredGuest == signature &&
+        _registeredGuestSecret == secret &&
+        _registeredAccount == null) {
+      return _guestResponse;
     }
 
-    if (token == null || token.isEmpty) return null;
-
-    final lang = AppState.instance.language == 'English' ? 'en' : 'te';
-    final place = AppState.instance.feedPlace;
-
     try {
-      final response =
-          await _dio.post('/api/v1/notifications/guest-device/', data: {
-        'device_id': devId,
-        'device_name': 'Mobile Device',
-        'device_type': deviceType,
-        'app_version': '1.0.0',
-        'fcm_token': token,
-        if (secret != null && secret.isNotEmpty) 'installation_secret': secret,
-        // Only a place the reader really has: the starting Telangana /
-        // Hyderabad would match them to Hyderabad's local notifications.
-        if (place.state.isNotEmpty) 'state': place.state,
-        if (place.district.isNotEmpty) 'district': place.district,
-        if (AppState.instance.feedCity.isNotEmpty)
-          'city': AppState.instance.feedCity,
-        if (place.subdistrict.isNotEmpty) 'subdistrict': place.subdistrict,
-        if (place.village.isNotEmpty) 'village': place.village,
-        'country': AppState.instance.country,
-        'preferences': {
-          'enabled': AppState.instance.pushNotificationsEnabled,
-          'content_language': lang,
-          'articles': true,
-          'posters': true,
-          'quotes': true,
-          'ugc': true,
-          'breaking_news': true,
-          'local_news': true,
-          'quiet_hours_start': '22:00:00',
-          'quiet_hours_end': '06:00:00',
-          'timezone': 'Asia/Kolkata',
-          // No max_per_hour / max_per_day: the backend's defaults decide.
-        },
-      });
-
+      final response = await _dio.post('/api/v1/notifications/guest-device/',
+          data: {
+            ...fields,
+            if (secret != null && secret.isNotEmpty)
+              'installation_secret': secret,
+            if (preferences.isNotEmpty) 'preferences': preferences,
+          },
+          options: Options(headers: {'X-Device-ID': device}));
+      final data = _responseData(response.data);
       final secretReturned = _extractInstallationSecret(response.data);
-      if (secretReturned != null && secretReturned.isNotEmpty &&
-          AppState.instance.deviceId == devId) {
-        await AppState.instance.setInstallationSecret(secretReturned);
+      if (app.deviceId == device &&
+          app.isLoggedIn == account &&
+          app.sessionId == session &&
+          !app.notificationLogoutInProgress) {
+        if (secretReturned != null && secretReturned.isNotEmpty) {
+          await app.setInstallationSecret(secretReturned);
+        }
+        _resetRetry();
+        _registeredGuest = signature;
+        _registeredGuestSecret = app.installationSecret;
+        _guestResponse = data;
+        _registeredAccount = null;
+        await app.confirmGuestPushChanges(pendingEnabled, pendingLanguage);
       }
-      return (response.data['data'] as Map<String, dynamic>?) ??
-          (response.data is Map<String, dynamic>
-              ? response.data as Map<String, dynamic>
-              : null);
-    } on DioException catch (dioErr) {
+      return data;
+    } on DioException catch (error) {
+      _deferRegistration(error, token);
+      if (recovery &&
+          error.response?.statusCode == 403 &&
+          app.deviceId == device &&
+          app.sessionId == session &&
+          app.isLoggedIn == account &&
+          app.fcmToken == token &&
+          !app.notificationLogoutInProgress) {
+        final code = _registrationCode(error);
+        if (code == 'DEVICE_TOKEN_CONFLICT' && enabled) {
+          final fresh = await _freshFcmToken();
+          if (fresh != null &&
+              fresh.isNotEmpty &&
+              fresh != token &&
+              app.deviceId == device &&
+              app.sessionId == session &&
+              app.isLoggedIn == account &&
+              app.pushNotificationsEnabled &&
+              (app.fcmToken == token || app.fcmToken == fresh)) {
+            app.fcmToken = fresh;
+            return _postGuestDevice(device, fresh, secret, recovery: false);
+          }
+        } else if (code == 'INSTALLATION_CREDENTIAL_REQUIRED' ||
+            code == 'INSTALLATION_UPGRADE_REQUIRED') {
+          final stored = await app.storedInstallationSecret();
+          if (stored != null &&
+              stored != secret &&
+              app.deviceId == device &&
+              app.sessionId == session &&
+              app.isLoggedIn == account) {
+            await app.setInstallationSecret(stored);
+            return _postGuestDevice(device, token, stored, recovery: false);
+          }
+        }
+      }
+      if (reportCredentialRejection && _isInstallationRejection(error)) rethrow;
       debugPrint(
-          '[ApiService] registerGuestDevice failed: ${dioErr.response?.statusCode}');
+          '[ApiService] Guest registration failed: ${error.response?.statusCode}');
       return null;
     } catch (_) {
       return null;
     }
   }
 
-  /// 2. APK Login Handoff Flow: POST /api/v1/notifications/device-token/
+  Map<String, dynamic> _responseData(dynamic body) =>
+      body is Map<String, dynamic>
+          ? (body['data'] as Map<String, dynamic>?) ?? body
+          : {};
+
+  /// POST /api/v1/notifications/device-token/
   Future<Map<String, dynamic>?> handoffDeviceToken({
     String? sessionId,
     String? fcmToken,
     String? installationSecret,
-  }) async {
-    final sessId = sessionId ?? AppState.instance.sessionId;
-    final token = fcmToken ?? AppState.instance.fcmToken;
-    final secret = installationSecret ?? AppState.instance.installationSecret;
+  }) {
+    final app = AppState.instance;
+    final device = app.deviceId;
+    final epoch = app.authEpoch;
+    var session = app.sessionId;
+    final user = app.userId;
+    final previousToken = app.fcmToken;
+    bool sameAccount() =>
+        epoch == app.authEpoch &&
+        app.isLoggedIn &&
+        app.deviceId == device &&
+        app.sessionId == session &&
+        app.userId == user &&
+        app.pushNotificationsEnabled &&
+        !app.notificationLogoutInProgress &&
+        !app.notificationTokenNeedsRemoval;
 
-    if (!AppState.instance.pushNotificationsEnabled) return null;
-    if (token == null || token.isEmpty) return null;
+    return _queueRegistration(() async {
+      if (!sameAccount()) return null;
+      var token = (app.fcmToken != previousToken
+              ? app.fcmToken
+              : fcmToken ?? app.fcmToken) ??
+          '';
+      if (token.trim().isEmpty ||
+          token.trim() != token ||
+          _registrationDelayed(token)) {
+        return null;
+      }
+      if (sessionId != null && sessionId != session) return null;
+      final secret = app.installationSecret ?? installationSecret;
+      var effectiveSession = sessionId ?? session;
+      Future<bool> restoreSession() async {
+        final sessions = await getDeviceSessions();
+        if (!sameAccount()) return false;
+        final matches = sessions
+            .whereType<Map>()
+            .where((s) => s['device_id'] == device && s['is_active'] != false)
+            .toList();
+        if (matches.length != 1) return false;
+        final id = (matches.single['session_id'] ?? matches.single['id'])
+            ?.toString()
+            .trim();
+        if (id == null ||
+            !_sessionUuid.hasMatch(id) ||
+            id == effectiveSession) {
+          return false;
+        }
+        session = effectiveSession = id;
+        await app.setSessionId(id);
+        return sameAccount();
+      }
 
-    try {
-      final response =
-          await _dio.post('/api/v1/notifications/device-token/', data: {
-        if (sessId != null && sessId.isNotEmpty) 'session_id': sessId,
-        'fcm_token': token,
-        if (secret != null && secret.isNotEmpty) 'installation_secret': secret,
-      });
-      return response.data['data'] as Map<String, dynamic>?;
-    } on DioException catch (dioErr) {
-      if (dioErr.response?.statusCode == 403) {
-        await registerGuestDevice(fcmToken: token);
-        if (AppState.instance.isLoggedIn) {
-          try {
-            final retryResp =
-                await _dio.post('/api/v1/notifications/device-token/', data: {
-              if (sessId != null && sessId.isNotEmpty) 'session_id': sessId,
-              'fcm_token': token,
-              if (AppState.instance.installationSecret != null)
-                'installation_secret': AppState.instance.installationSecret,
-            });
-            return retryResp.data['data'] as Map<String, dynamic>?;
-          } catch (_) {}
+      if (app.authToken?.trim().isEmpty ?? true) return null;
+      if (!_sessionUuid.hasMatch(effectiveSession ?? '')) {
+        try {
+          if (!await restoreSession()) return null;
+        } catch (_) {
+          return null;
         }
       }
-      return null;
-    } catch (_) {
-      return null;
-    }
+      final signature = (
+        device: device,
+        session: effectiveSession,
+        token: token,
+        secret: secret,
+        user: user
+      );
+      if (_registeredAccount == signature) return _accountResponse;
+
+      Future<Response<dynamic>> send(String? credential) =>
+          _dio.post('/api/v1/notifications/device-token/',
+              data: {
+                if (effectiveSession?.isNotEmpty ?? false)
+                  'session_id': effectiveSession,
+                'fcm_token': token,
+                if (credential?.isNotEmpty ?? false)
+                  'installation_secret': credential,
+              },
+              options: Options(extra: {'notificationContext': sameAccount}));
+
+      try {
+        Response<dynamic> response;
+        try {
+          response = await send(secret);
+        } on DioException catch (error) {
+          if (error.response?.statusCode != 403 || !sameAccount()) rethrow;
+          final code = _registrationCode(error);
+          if (code == 'DEVICE_TOKEN_CONFLICT') {
+            final fresh = await _freshFcmToken();
+            if (fresh == null ||
+                fresh.isEmpty ||
+                fresh == token ||
+                !sameAccount() ||
+                (app.fcmToken != token && app.fcmToken != fresh)) {
+              return null;
+            }
+            app.fcmToken = token = fresh;
+          } else if (code == 'ACTIVE_SESSION_REQUIRED' ||
+              code == 'DEVICE_LOGIN_REQUIRED') {
+            if (!await restoreSession()) return null;
+          } else if (code == 'INSTALLATION_UPGRADE_REQUIRED') {
+            await _postGuestDevice(device, token, secret, force: true);
+            if (app.installationSecret == secret) return null;
+          } else if (code == 'INSTALLATION_CREDENTIAL_REQUIRED') {
+            final stored = await app.storedInstallationSecret();
+            if (stored == null || stored == secret || !sameAccount()) {
+              return null;
+            }
+            await app.setInstallationSecret(stored);
+          } else {
+            rethrow;
+          }
+          if (!sameAccount() || app.fcmToken != token) return null;
+          response = await send(app.installationSecret);
+        }
+        final data = _responseData(response.data);
+        if (sameAccount()) {
+          final returned = _extractInstallationSecret(response.data);
+          if (returned != null && returned.isNotEmpty) {
+            await app.setInstallationSecret(returned);
+          }
+          _resetRetry();
+          _registeredAccount = (
+            device: device,
+            session: effectiveSession,
+            token: token,
+            secret: app.installationSecret,
+            user: user
+          );
+          _accountResponse = data;
+          _registeredGuest = null;
+        }
+        return data;
+      } on DioException catch (e) {
+        if (sameAccount()) _deferRegistration(e, token);
+        return null;
+      } catch (_) {
+        return null;
+      }
+    });
   }
 
-  Future<void> updateFcmToken(String token) async {
-    if (AppState.instance.isLoggedIn) {
-      await handoffDeviceToken(fcmToken: token);
-    } else {
-      await registerGuestDevice(fcmToken: token);
+  void invalidateNotificationRegistration() {
+    _resetRetry();
+    _registeredGuest = null;
+    _registeredAccount = null;
+    _registeredGuestSecret = null;
+    _guestResponse = null;
+    _accountResponse = null;
+  }
+
+  Future<bool> updateFcmToken(String token) async {
+    if (token.trim().isEmpty || token.trim() != token) return false;
+    if (!AppState.instance.pushNotificationsEnabled ||
+        AppState.instance.notificationLogoutInProgress ||
+        AppState.instance.notificationTokenNeedsRemoval) {
+      return false;
     }
+    AppState.instance.fcmToken = token;
+    if (AppState.instance.isLoggedIn) {
+      return await handoffDeviceToken(fcmToken: token) != null;
+    }
+    return await registerGuestDevice(fcmToken: token) != null;
   }
 
   Future<Map<String, dynamic>> register(Map<String, dynamic> data) async {
@@ -489,23 +780,30 @@ class ApiService {
     }
   }
 
-  Future<Map<String, dynamic>> refreshToken(String refreshToken) async {
-    final response = await _dio.post('/api/v1/auth/token/refresh/', data: {
-      'refresh': refreshToken,
-      'device_id': AppState.instance.deviceId,
-    });
-    return response.data['data'] as Map<String, dynamic>;
-  }
-
-  Future<void> logout(String refreshToken,
-      {bool logoutAllDevices = false}) async {
+  Future<bool> logout(String refreshToken,
+      {bool logoutAllDevices = false, String? accessToken}) async {
     try {
-      await _dio.post('/api/v1/auth/logout/', data: {
-        'refresh': refreshToken,
-        'logout_all_devices': logoutAllDevices,
-      });
-    } catch (e) {
-      // Silently fail logout if network is unreachable
+      await _dio.post('/api/v1/auth/logout/',
+          options: Options(
+              sendTimeout: const Duration(seconds: 10),
+              receiveTimeout: const Duration(seconds: 10),
+              headers: {
+                if (accessToken != null &&
+                    !ApiClient.accessExpired(accessToken))
+                  'Authorization': 'Bearer $accessToken'
+              }),
+          data: {
+            'refresh': refreshToken,
+            'logout_all_devices': logoutAllDevices,
+          });
+      return true;
+    } on DioException catch (e) {
+      // An already revoked refresh token needs no more attempts.
+      final code = _registrationCode(e);
+      return const {'TOKEN_REVOKED', 'REFRESH_EXPIRED', 'TOKEN_BLACKLISTED'}
+          .contains(code);
+    } catch (_) {
+      return false;
     }
   }
 
@@ -754,7 +1052,8 @@ class ApiService {
       if (match.villageId != null) 'village_id': match.villageId,
     };
     if (patchData.isEmpty || !await updateLocationProfile(patchData)) {
-      throw LocationException('Could not save your location. Please try again.');
+      throw LocationException(
+          'Could not save your location. Please try again.');
     }
     AppState.instance.setDeviceLocation(
       location,
@@ -770,7 +1069,6 @@ class ApiService {
         debugPrint('Failed to send GPS telemetry: $error');
       });
     }
-
   }
 
   Future<void> resolveAndSyncCanonicalLocation(DeviceLocation location) async {
@@ -984,21 +1282,26 @@ class ApiService {
         : '/api/v1/auth/locations/guest/';
     try {
       Future<bool> save(PollReader expected) async {
-        final response = await _dio.patch(endpoint, data: data,
+        final response = await _dio.patch(endpoint,
+            data: data,
             options: Options(
                 followRedirects: false, extra: {'pollReader': expected}));
         final body = response.data;
         return response.statusCode == 200 &&
             (body is! Map || body['errors'] == null);
       }
+
       final expected = await () async {
         try {
           return await save(reader) ? reader : null;
         } on DioException catch (error) {
-          if (reader.authenticated || error.response?.statusCode != 403) rethrow;
+          if (reader.authenticated || error.response?.statusCode != 403) {
+            rethrow;
+          }
           await _repairPollInstallation(reader);
           final recovered = currentPollReader;
-          if (recovered.authenticated || recovered.device != reader.device ||
+          if (recovered.authenticated ||
+              recovered.device != reader.device ||
               recovered.secret == reader.secret) {
             rethrow;
           }
@@ -2060,8 +2363,17 @@ class ApiService {
   }
 
   Future<Map<String, dynamic>> submitUgc(Map<String, dynamic> data) async {
-    final response = await _dio.post('/api/v1/ugc/submit/', data: data);
+    final response = await _dio.post('/api/v1/ugc/submit/',
+        data: data,
+        options: Options(
+            sendTimeout: const Duration(seconds: 60),
+            receiveTimeout: const Duration(seconds: 60)));
     return response.data['data'] as Map<String, dynamic>;
+  }
+
+  Options _mediaOptions(FormData body) {
+    final limit = Duration(seconds: body.length > 10 * 1024 * 1024 ? 180 : 120);
+    return Options(sendTimeout: limit, receiveTimeout: limit);
   }
 
   Future<Map<String, dynamic>> uploadMedia({
@@ -2080,6 +2392,7 @@ class ApiService {
     });
     final response = await _dio.post(
       '/api/v1/ugc/upload-media/',
+      options: _mediaOptions(formData),
       data: formData,
       onSendProgress: onSendProgress,
       cancelToken: cancelToken,
@@ -2123,6 +2436,7 @@ class ApiService {
     formData.files.addAll(files.map((file) => MapEntry('files', file)));
     final response = await _dio.post(
       '/api/v1/ugc/upload-media/',
+      options: _mediaOptions(formData),
       data: formData,
       onSendProgress: onSendProgress,
       cancelToken: cancelToken,
@@ -2150,6 +2464,7 @@ class ApiService {
     String? status,
     String? cursor,
     int pageSize = 20,
+    bool requireSubmissionTimestamp = false,
   }) async {
     final query = <String, dynamic>{'page_size': pageSize};
     if (status != null && status.isNotEmpty && status.toLowerCase() != 'all') {
@@ -2162,7 +2477,15 @@ class ApiService {
     final List data = body['data'] is List ? body['data'] as List : const [];
     final meta = body['meta'] is Map ? body['meta'] as Map : const {};
     return (
-      posts: data.whereType<Map>().map(_reporterPostFromJson).toList(),
+      posts: data
+          .whereType<Map>()
+          .where((row) =>
+              !requireSubmissionTimestamp ||
+              (DateTime.tryParse(row['created_at']?.toString() ?? '') != null &&
+                  const {'IMAGE', 'VIDEO'}
+                      .contains(row['content_type']?.toString().toUpperCase())))
+          .map(_reporterPostFromJson)
+          .toList(),
       nextCursor: cursorFrom(meta['next'] ?? meta['next_cursor']),
     );
   }
@@ -2449,14 +2772,35 @@ class ApiService {
     }
   }
 
-  Future<bool> markNotificationRead(String notificationId) async {
-    try {
-      final response =
-          await _dio.post('/api/v1/notifications/inbox/$notificationId/read/');
-      return response.statusCode == 200 || response.statusCode == 201;
-    } catch (_) {
-      return false;
+  final _readRequests = <(String?, String?, String), Future<bool>>{};
+  final _completedReads = <(String?, String?, String)>{};
+
+  Future<bool> markNotificationRead(String inboxId) {
+    final app = AppState.instance;
+    final key = (app.userId, app.sessionId, inboxId);
+    if (!app.isLoggedIn || inboxId.isEmpty || inboxId.startsWith('push_')) {
+      return Future.value(false);
     }
+    if (_completedReads.contains(key)) return Future.value(true);
+    return _readRequests.putIfAbsent(key, () async {
+      try {
+        await _dio.post(
+            '/api/v1/notifications/inbox/${Uri.encodeComponent(inboxId)}/read/',
+            data: <String, dynamic>{});
+        _completedReads.add(key);
+        return true;
+      } on DioException catch (e) {
+        if (e.response?.statusCode == 404) _completedReads.add(key);
+        return false;
+      } catch (_) {
+        return false;
+      } finally {
+        _readRequests.remove(key);
+        if (_completedReads.length > 200) {
+          _completedReads.remove(_completedReads.first);
+        }
+      }
+    });
   }
 
   // --- Notification Preferences & Subscriptions ---
@@ -2469,14 +2813,35 @@ class ApiService {
     }
   }
 
-  Future<bool> updateNotificationPreferences(Map<String, dynamic> data) async {
-    try {
-      final response =
-          await _dio.patch('/api/v1/notifications/preferences/', data: data);
-      return response.statusCode == 200 || response.statusCode == 204;
-    } catch (_) {
-      return false;
-    }
+  Future<void> _preferenceTail = Future<void>.value();
+
+  Future<bool> updateNotificationPreferences(Map<String, dynamic> data) {
+    final changes = NotificationPreferenceWrite.serialize(data);
+    if (changes.isEmpty) return Future.value(true);
+    final app = AppState.instance;
+    final session = app.sessionId;
+    final user = app.userId;
+    final device = app.deviceId;
+    bool sameAccount() =>
+        app.isLoggedIn &&
+        app.sessionId == session &&
+        app.userId == user &&
+        app.deviceId == device &&
+        !app.notificationLogoutInProgress;
+    final result = _preferenceTail.then((_) async {
+      if (!sameAccount()) return false;
+      try {
+        final response = await _dio.patch('/api/v1/notifications/preferences/',
+            data: changes,
+            options: Options(extra: {'notificationContext': sameAccount}));
+        return sameAccount() &&
+            (response.statusCode == 200 || response.statusCode == 204);
+      } catch (_) {
+        return false;
+      }
+    });
+    _preferenceTail = result.then<void>((_) {});
+    return result;
   }
 
   Future<List<Map<String, dynamic>>> getNotificationSubscriptions() async {
@@ -2557,7 +2922,8 @@ class ApiService {
 
   // Re-register only the existing installation. Polls must not rotate an ID.
   Future<void> _repairPollInstallation(PollReader reader) async {
-    if (reader.authenticated || reader.device.isEmpty ||
+    if (reader.authenticated ||
+        reader.device.isEmpty ||
         reader != currentPollReader) {
       return;
     }
@@ -2580,18 +2946,20 @@ class ApiService {
     _pollCooldowns.removeWhere((_, until) => !until.isAfter(now));
     final until = _pollCooldowns[reader.voter];
     if (until != null) {
-      throw PollFailure(PollProblem.throttled, retryAfter: until.difference(now));
+      throw PollFailure(PollProblem.throttled,
+          retryAfter: until.difference(now));
     }
-    final options = Options(followRedirects: false, extra: {'pollReader': reader});
+    final options =
+        Options(followRedirects: false, extra: {'pollReader': reader});
     try {
       final separator = path.indexOf('?');
       final response = vote == null
           ? await _dio.get(
               separator < 0 ? path : path.substring(0, separator),
               queryParameters: Uri.parse(path).queryParametersAll.map(
-                (key, values) =>
-                    MapEntry(key, values.length == 1 ? values.single : values),
-              ),
+                    (key, values) => MapEntry(
+                        key, values.length == 1 ? values.single : values),
+                  ),
               options: options,
             )
           : await _dio.post(path, options: options, data: vote);
@@ -2619,16 +2987,26 @@ class ApiService {
 
   String? _safePollNext(String? raw) {
     final link = raw == null ? null : Uri.tryParse(raw);
-    if (link == null || raw!.isEmpty) return null;
+    if (link == null || raw!.trim().isEmpty) return null;
     final base = Uri.parse(_dio.options.baseUrl).resolve(_pollsPath);
     final uri = base.resolveUri(link);
-    if (uri.scheme != base.scheme || uri.host != base.host ||
-        uri.port != base.port || uri.path != base.path ||
-        uri.userInfo.isNotEmpty || uri.hasFragment ||
-        uri.queryParameters.keys.any((key) =>
-            RegExp(r'secret|token|authorization', caseSensitive: false)
-                .hasMatch(key))) {
+    if (uri.scheme != base.scheme ||
+        uri.host != base.host ||
+        uri.port != base.port ||
+        uri.path != base.path ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasFragment ||
+        uri.queryParametersAll.entries.any((entry) =>
+            !const {'page', 'page_size', 'cursor', 'offset', 'limit'}
+                .contains(entry.key) ||
+            entry.value.length != 1)) {
       return null;
+    }
+    for (final key in ['page_size', 'limit']) {
+      final rawSize = uri.queryParameters[key];
+      if (rawSize == null) continue;
+      final size = int.tryParse(rawSize);
+      if (size == null || size < 1 || size > 100) return null;
     }
     return uri.hasQuery ? '${uri.path}?${uri.query}' : uri.path;
   }
@@ -2642,11 +3020,12 @@ class ApiService {
       while (next != null && visited.add(next)) {
         final response = await _pollRequest(next, reader);
         final body = response.data;
-        final data = body is Map && body['errors'] == null ? body['data'] : null;
+        final data =
+            body is Map && body['errors'] == null ? body['data'] : null;
         if (data is! List) break;
         for (final row in data.whereType<Map<String, dynamic>>()) {
           final poll = Poll.fromJson(row);
-          if (poll.id.isNotEmpty) {
+          if (poll.id.isNotEmpty && !poll.closed) {
             _pollReaders[poll] = reader;
             polls.putIfAbsent(poll.id, () => poll);
           }
@@ -2706,11 +3085,13 @@ class ApiService {
           (reader.device.isEmpty || reader.secret?.isNotEmpty != true)) {
         await _repairPollInstallation(reader);
         throw PollFailure(reader == currentPollReader
-            ? PollProblem.credential : PollProblem.readerChanged);
+            ? PollProblem.credential
+            : PollProblem.readerChanged);
       }
       submitted = true;
       final response = await _pollRequest(
-        '$_pollsPath${Uri.encodeComponent(pollId)}/vote/', reader,
+        '$_pollsPath${Uri.encodeComponent(pollId)}/vote/',
+        reader,
         vote: {if (legacy) 'choice': optionId else 'option_id': optionId},
       );
       final poll = _pollFromObject(response.data, pollId);

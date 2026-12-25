@@ -1,4 +1,4 @@
- import 'dart:async' hide TimeoutException;
+import 'dart:async' hide TimeoutException;
 import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
@@ -42,12 +42,14 @@ class TestMockAdapter implements HttpClientAdapter {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  const MethodChannel secureStorageChannel = MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
+  const MethodChannel secureStorageChannel =
+      MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
   final Map<String, String> mockSecureStorage = {};
 
   setUpAll(() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(secureStorageChannel, (MethodCall methodCall) async {
+        .setMockMethodCallHandler(secureStorageChannel,
+            (MethodCall methodCall) async {
       if (methodCall.method == 'read') {
         return mockSecureStorage[methodCall.arguments?['key']];
       } else if (methodCall.method == 'write') {
@@ -89,7 +91,8 @@ void main() {
 
       final response = ApiResponse<List<String>>.fromJson(
         json,
-        (data) => (data as List).map((e) => (e as Map)['title'].toString()).toList(),
+        (data) =>
+            (data as List).map((e) => (e as Map)['title'].toString()).toList(),
       );
 
       expect(response.isSuccess, isTrue);
@@ -291,8 +294,154 @@ void main() {
       client = ApiClient();
     });
 
+    test('guest drops stale tokens and never sends protected requests',
+        () async {
+      AppState.instance
+        ..isLoggedIn = false
+        ..authToken = 'stale';
+      final sent = <String>[];
+      client.dio.httpClientAdapter = TestMockAdapter((o) async {
+        expect(o.headers['Authorization'], isNull);
+        sent.add(o.path);
+        return TestMockAdapter.jsonResponse({}, 200);
+      });
+      for (final path in [
+        '/api/v1/auth/me/',
+        '/api/v1/notifications/inbox/',
+        '/api/v1/notifications/device-token/'
+      ]) {
+        await expectLater(client.dio.get(path), throwsA(isA<DioException>()));
+      }
+      await client.dio.get('/api/v1/ads/');
+      expect(sent, ['/api/v1/ads/']);
+    });
+
+    test('parallel 401s rotate once and each replay stops at a second 401',
+        () async {
+      AppState.instance
+        ..isLoggedIn = true
+        ..authToken = 'expired'
+        ..refreshToken = 'refresh';
+      var refreshes = 0;
+      var calls = 0;
+      client.dio.httpClientAdapter = TestMockAdapter((o) async {
+        if (o.path.endsWith('/refresh/')) {
+          refreshes++;
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          return TestMockAdapter.jsonResponse({
+            'data': {'access': 'new', 'refresh': 'rotated'}
+          }, 200);
+        }
+        calls++;
+        return TestMockAdapter.jsonResponse({
+          'errors': {
+            'details': {'error_code': 'AUTH_EXPIRED'}
+          }
+        }, 401);
+      });
+      await Future.wait([
+        for (var i = 0; i < 5; i++)
+          expectLater(client.dio.get('/test/$i'), throwsA(isA<DioException>()))
+      ]);
+      expect(refreshes, 1);
+      expect(calls, 10);
+    });
+
+    test('expired JWT refreshes before the first protected call', () async {
+      final expired = base64Url.encode(utf8.encode('{"exp":100}'));
+      AppState.instance
+        ..isLoggedIn = true
+        ..authToken = 'jwt.$expired.sig'
+        ..refreshToken = 'stored';
+      final calls = <RequestOptions>[];
+      client.dio.httpClientAdapter = TestMockAdapter((o) async {
+        calls.add(o);
+        return TestMockAdapter.jsonResponse({
+          'data': {'access': 'rotated-access'}
+        }, 200);
+      });
+      await client.dio.get('/api/v1/auth/me/');
+      expect(calls.map((o) => o.path),
+          ['/api/v1/auth/token/refresh/', '/api/v1/auth/me/']);
+      expect(calls.last.headers['Authorization'], 'Bearer rotated-access');
+    });
+
+    test('Retry-After blocks repeated transport sends', () async {
+      var sent = 0;
+      client.dio.httpClientAdapter = TestMockAdapter((o) async {
+        sent++;
+        return ResponseBody.fromString('{}', 429, headers: {
+          'retry-after': ['60']
+        });
+      });
+      for (var i = 0; i < 2; i++) {
+        await expectLater(
+            client.dio.get('/limited'),
+            throwsA(isA<DioException>()
+                .having((e) => e.response?.statusCode, 'status', 429)));
+      }
+      expect(sent, 1);
+    });
+
+    test('logout cancels an active refresh and ignores its late response',
+        () async {
+      final app = AppState.instance
+        ..isLoggedIn = true
+        ..authToken = 'expired'
+        ..refreshToken = 'old';
+      final started = Completer<void>();
+      final release = Completer<void>();
+      client.dio.httpClientAdapter = TestMockAdapter((o) async {
+        if (o.path.endsWith('/refresh/')) {
+          started.complete();
+          await release.future;
+          return TestMockAdapter.jsonResponse({
+            'data': {'access': 'stale', 'refresh': 'stale'}
+          }, 200);
+        }
+        return TestMockAdapter.jsonResponse(
+            {}, o.path.endsWith('/logout/') ? 200 : 401);
+      });
+      final call = expectLater(
+          client.dio.get('/old-session'), throwsA(isA<DioException>()));
+      await started.future;
+      await app.logout();
+      release.complete();
+      await call;
+      expect(app.authToken, isNull);
+      expect(app.refreshToken, isNull);
+    });
+
+    test('a delayed refresh rejection cannot sign out a restored login',
+        () async {
+      final app = AppState.instance
+        ..isLoggedIn = true
+        ..authToken = 'first-access'
+        ..refreshToken = 'stored-refresh';
+      final started = Completer<void>();
+      final release = Completer<void>();
+      client.dio.httpClientAdapter = TestMockAdapter((options) async {
+        if (options.path.endsWith('/refresh/')) {
+          started.complete();
+          await release.future;
+        }
+        return TestMockAdapter.jsonResponse({}, 401);
+      });
+      final call = expectLater(
+          client.dio.get('/old-session'), throwsA(isA<DioException>()));
+      await started.future;
+      app.authEpoch++;
+      app.authToken = 'restored-access';
+      release.complete();
+      await call;
+      expect(app.isLoggedIn, isTrue);
+      expect(app.authToken, 'restored-access');
+    });
+
     test('attaches Bearer token and X-Device-ID on requests', () async {
-      AppState.instance.authToken = 'valid_access_token_123';
+      AppState.instance
+        ..isLoggedIn = true
+        ..authToken = 'valid_access_token_123';
       AppState.instance.deviceId = 'device_xyz_789';
 
       String? sentAuth;
@@ -311,7 +460,9 @@ void main() {
     });
 
     test('refreshes token on 401 and retries original request', () async {
-      AppState.instance.authToken = 'expired_token';
+      AppState.instance
+        ..isLoggedIn = true
+        ..authToken = 'expired_token';
       AppState.instance.refreshToken = 'valid_refresh_token';
 
       client.dio.httpClientAdapter = TestMockAdapter((options) async {
@@ -324,12 +475,16 @@ void main() {
           }, 200);
         }
 
-        if (options.headers['Authorization'] == 'Bearer newly_minted_access_token') {
-          return TestMockAdapter.jsonResponse({'data': 'success_after_refresh'}, 200);
+        if (options.headers['Authorization'] ==
+            'Bearer newly_minted_access_token') {
+          return TestMockAdapter.jsonResponse(
+              {'data': 'success_after_refresh'}, 200);
         }
 
         // Return 401 for old token
-        return TestMockAdapter.jsonResponse({'errors': {'code': 401, 'message': 'Expired'}}, 401);
+        return TestMockAdapter.jsonResponse({
+          'errors': {'code': 401, 'message': 'Expired'}
+        }, 401);
       });
 
       final response = await client.get('/protected-resource');
@@ -338,14 +493,20 @@ void main() {
     });
 
     test('clears auth on failed refresh without navigation loop', () async {
-      AppState.instance.authToken = 'expired_token';
+      AppState.instance
+        ..isLoggedIn = true
+        ..authToken = 'expired_token';
       AppState.instance.refreshToken = 'invalid_refresh_token';
 
       client.dio.httpClientAdapter = TestMockAdapter((options) async {
         if (options.path.contains('/auth/token/refresh/')) {
-          return TestMockAdapter.jsonResponse({'errors': {'code': 400, 'message': 'Invalid refresh token'}}, 400);
+          return TestMockAdapter.jsonResponse({
+            'errors': {'code': 400, 'message': 'Invalid refresh token'}
+          }, 400);
         }
-        return TestMockAdapter.jsonResponse({'errors': {'code': 401, 'message': 'Unauthorized'}}, 401);
+        return TestMockAdapter.jsonResponse({
+          'errors': {'code': 401, 'message': 'Unauthorized'}
+        }, 401);
       });
 
       await expectLater(
@@ -367,17 +528,61 @@ void main() {
       });
 
       // Fire two identical GET requests concurrently
-      final f1 = client.get('/dedup-endpoint', queryParameters: {'tag': 'news'});
-      final f2 = client.get('/dedup-endpoint', queryParameters: {'tag': 'news'});
+      final f1 =
+          client.get('/dedup-endpoint', queryParameters: {'tag': 'news'});
+      final f2 =
+          client.get('/dedup-endpoint', queryParameters: {'tag': 'news'});
 
-      completer.complete(TestMockAdapter.jsonResponse({'data': 'dedup_result'}, 200));
+      completer.complete(
+          TestMockAdapter.jsonResponse({'data': 'dedup_result'}, 200));
 
       final r1 = await f1;
       final r2 = await f2;
 
-      expect(serverCalls, 1); // Verified only one request dispatched to network!
+      expect(
+          serverCalls, 1); // Verified only one request dispatched to network!
       expect(r1.data['data'], 'dedup_result');
       expect(r2.data['data'], 'dedup_result');
+    });
+
+    test('a gateway failure refreshing auth preserves the session', () async {
+      final app = AppState.instance;
+      app
+        ..isLoggedIn = true
+        ..authToken = 'old-access'
+        ..refreshToken = 'old-refresh';
+      client.dio.httpClientAdapter = TestMockAdapter((options) async {
+        final refresh = options.path == '/api/v1/auth/token/refresh/';
+        return TestMockAdapter.jsonResponse({}, refresh ? 502 : 401);
+      });
+
+      await expectLater(client.get('/protected-failure'),
+          throwsA(isA<UnauthorizedException>()));
+      expect(app.isLoggedIn, isTrue);
+      expect(app.refreshToken, 'old-refresh');
+    });
+
+    test('auth refresh does not replay a submission POST', () async {
+      final app = AppState.instance;
+      app
+        ..isLoggedIn = true
+        ..authToken = 'old-access'
+        ..refreshToken = 'old-refresh';
+      var submissions = 0;
+      client.dio.httpClientAdapter = TestMockAdapter((options) async {
+        if (options.path == '/api/v1/auth/token/refresh/') {
+          return TestMockAdapter.jsonResponse({
+            'data': {'access': 'fresh-access', 'refresh': 'fresh-refresh'},
+          }, 200);
+        }
+        submissions++;
+        return TestMockAdapter.jsonResponse({}, 401);
+      });
+
+      await expectLater(client.post('/api/v1/ugc/submit/', data: {}),
+          throwsA(isA<UnauthorizedException>()));
+      expect(submissions, 1);
+      expect(app.authToken, 'fresh-access');
     });
   });
 
@@ -387,7 +592,8 @@ void main() {
     });
 
     test('remote success populates repository cache', () async {
-      ApiClient.instance.dio.httpClientAdapter = TestMockAdapter((options) async {
+      ApiClient.instance.dio.httpClientAdapter =
+          TestMockAdapter((options) async {
         return TestMockAdapter.jsonResponse({
           'data': {
             'id': 'art-1',
@@ -401,18 +607,22 @@ void main() {
         }, 200);
       });
 
-      final article = await NewsArticleRepository.instance.getDetail('telangana-tech-summit');
+      final article = await NewsArticleRepository.instance
+          .getDetail('telangana-tech-summit');
       expect(article.slug, 'telangana-tech-summit');
       expect(article.title, 'Telangana Tech Summit');
 
       // Subsequent call should hit cache without network
       int networkHits = 0;
-      ApiClient.instance.dio.httpClientAdapter = TestMockAdapter((options) async {
+      ApiClient.instance.dio.httpClientAdapter =
+          TestMockAdapter((options) async {
         networkHits++;
-        throw DioException(requestOptions: options, type: DioExceptionType.badResponse);
+        throw DioException(
+            requestOptions: options, type: DioExceptionType.badResponse);
       });
 
-      final cached = await NewsArticleRepository.instance.getDetail('telangana-tech-summit');
+      final cached = await NewsArticleRepository.instance
+          .getDetail('telangana-tech-summit');
       expect(cached.title, 'Telangana Tech Summit');
       expect(networkHits, 0); // Cache hit!
     });

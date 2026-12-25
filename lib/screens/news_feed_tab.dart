@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:ui' as dart_ui;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../core/navigation/app_navigator.dart';
 import '../models/news_article.dart';
 import '../theme/article_typography.dart';
@@ -288,8 +288,7 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
     if (bulk != null && bulk.isNotEmpty) {
       AnalyticsQueue.instance.endpoint = bulk;
     }
-    // The network just answered; a good moment to send what queued offline.
-    unawaited(AnalyticsQueue.instance.flush());
+    AnalyticsQueue.instance.networkAvailable();
   }
 
   /// `/feed/`: [reset] loads the first page (refresh, category, new place);
@@ -563,8 +562,6 @@ class _NewsFeedTabState extends State<NewsFeedTab> {
       _latestLoaded = false;
       _latestFailed = false;
     });
-    unawaited(AnalyticsQueue.instance
-        .track('category_select', metadata: {'category': slug ?? 'all'}));
     _loadLatest(reset: true);
   }
 

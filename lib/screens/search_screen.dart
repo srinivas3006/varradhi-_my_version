@@ -4,7 +4,7 @@ import 'package:dio/dio.dart';
 import '../widgets/search/universal_search_view.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../state/app_state.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../localization/app_translations.dart';
 import '../models/news_article.dart';
 import '../services/api_service.dart';

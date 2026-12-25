@@ -1,7 +1,7 @@
 import '../services/content_analytics.dart';
 import 'dart:async';
 import 'dart:ui';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import '../core/feed/ugc_feed_freshness.dart';
 import '../core/navigation/app_navigator.dart';
@@ -359,6 +359,16 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
 
     // Track dwell and page selection in AdDeliveryService
     AdDeliveryService.instance.onPageSelected(index);
+    if (!isSwipingBack) {
+      unawaited(_controller.requestManagedAdAfter(index,
+          stillReading: () =>
+              mounted &&
+              _currentPage.value == index &&
+              (ModalRoute.of(context)?.isCurrent ?? true) &&
+              (WidgetsBinding.instance.lifecycleState == null ||
+                  WidgetsBinding.instance.lifecycleState ==
+                      AppLifecycleState.resumed)));
+    }
 
     // Debounced early prefetch to avoid network burst spikes on rapid swipes
     _controller.prefetchNextPageIfNeeded(index);
@@ -729,7 +739,7 @@ class _SpotlightScreenViewState extends State<SpotlightScreenView>
             ad: item.adBanner!,
             active: isCurrent,
             exposureKey: 'spotlight_${_controller.state.generation}_${item.id}',
-            onClose: () => _controller.removeAdAt(index),
+            onClose: () => _controller.removeAdById(item.id),
             // No duration from the backend: images close after 5 s; a video
             // is not cut off mid-play (plain Skip, no timer).
             durationSeconds: item.adBanner!.displayDurationSeconds > 0

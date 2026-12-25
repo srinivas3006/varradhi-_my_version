@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vaaradhi/core/network/dio_client.dart';
 import 'package:vaaradhi/features/reels/reels_screen.dart';
@@ -47,6 +48,14 @@ void main() {
   late HttpClientAdapter previous;
 
   setUp(() {
+    PackageInfo.setMockInitialValues(
+      appName: 'Vaaradhi',
+      packageName: 'com.varadhi',
+      version: '9.8.7',
+      buildNumber: '65',
+      buildSignature: '',
+    );
+    ApiService.instance.invalidateNotificationRegistration();
     SharedPreferences.setMockInitialValues({});
     previous = ApiClient.instance.dio.httpClientAdapter;
     adapter = _Adapter();

@@ -39,7 +39,7 @@ void main() {
     final a = _story('a');
     final again = _story('a'); // same story, new object from the next page
     final merged = SpotlightController.appendOnly(
-        [a, SpotlightItem.shimmer()], [again, _story('b')]);
+        [a, SpotlightItem.shimmer()], [again, _story('b'), _story('b')]);
     expect(_ids(merged), ['a', 'b']);
     expect(merged.where((i) => i.type == SpotlightType.shimmer), isEmpty);
   });

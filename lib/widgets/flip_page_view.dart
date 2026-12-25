@@ -1,5 +1,5 @@
 import 'dart:math' as math;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// A vertical paging view that mimics a "flipping magazine page" transition:
 /// as you swipe up, the current card folds upward around its top edge (like

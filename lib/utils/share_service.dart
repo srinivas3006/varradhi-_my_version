@@ -317,7 +317,7 @@ class ShareService {
       );
       final card =
           await _captureNewsCard(cardWidget, width: cardWidget.cardWidth);
-      if (card == null) return _buildWatermarkOnlyFile(article);
+      if (card == null) return await _buildWatermarkOnlyFile(article);
 
       final dir = await getTemporaryDirectory();
       final safeId = article.id.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');

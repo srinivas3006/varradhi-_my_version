@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// AppNavigator provides debounced, safe navigation primitives that prevent
 /// duplicate route stacking caused by rapid successive user taps.

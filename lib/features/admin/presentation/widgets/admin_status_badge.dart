@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../../data/models/admin_ugc_status.dart';
 
 class AdminStatusBadge extends StatelessWidget {

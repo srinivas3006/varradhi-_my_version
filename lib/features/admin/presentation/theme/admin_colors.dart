@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Color tokens for the Admin UGC Moderation console only. Deliberately
 /// separate from the app's global AppColors/AppTheme (lib/theme/app_theme.dart)

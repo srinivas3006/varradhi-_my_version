@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:video_player/video_player.dart';
 import '../core/errors/ugc_error.dart';
@@ -13,7 +13,6 @@ import '../theme/app_theme.dart';
 import '../state/app_state.dart';
 import '../widgets/auth/auth_ui.dart';
 import '../widgets/ugc_location_sheet.dart';
-import '../repositories/ugc_draft_repository.dart';
 import 'account_signup_screen.dart';
 import 'ugc_phone_verify_screen.dart';
 import 'submission_status_screen.dart';
@@ -39,6 +38,8 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
   bool _checkingVerification = false;
   UgcUploadStatus _lastStatus = UgcUploadStatus.idle;
 
+  bool _restoringDraft = true;
+
   @override
   void initState() {
     super.initState();
@@ -47,9 +48,12 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
     // An upload that stopped half-way (app closed after the submission was
     // created) comes back, so retrying finishes it instead of duplicating.
     _controller.resumeUnfinishedUpload().then((resumed) {
-      if (!resumed || !mounted) return;
+      if (!mounted) return;
+      setState(() => _restoringDraft = false);
+      if (!resumed) return;
       _titleController.text = _controller.title;
       _captionController.text = _controller.description;
+      if (_controller.hasUnconfirmedSubmission) return;
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(const SnackBar(
         content: Text(
             'పూర్తికాని అప్‌లోడ్ తిరిగి తెరవబడింది — మీడియాను మళ్లీ అప్‌లోడ్ చేయండి.'),
@@ -65,12 +69,6 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
     _captionController.addListener(() {
       _controller.setDescription(_captionController.text);
     });
-
-    // Always start with a fresh clean slate so the screen never holds previous article data
-    _titleController.clear();
-    _captionController.clear();
-    _controller.reset();
-    unawaited(UgcDraftRepository.instance.clearDraft());
 
     // A guest is not bounced to the login route on open: build() shows the
     // "log in to post news" page, whose button starts login. Once logged in,
@@ -170,16 +168,24 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
       ),
     );
     if (discard == true) {
+      if (_controller.hasRecoverableSubmission ||
+          _controller.isSubmittingOrUploading) {
+        return true;
+      }
       _titleController.clear();
       _captionController.clear();
       unawaited(_controller.reset());
-      unawaited(UgcDraftRepository.instance.clearDraft());
       return true;
     }
     return false;
   }
 
   void _onSubmitPressed() {
+    if (_restoringDraft ||
+        _checkingVerification ||
+        _controller.isSubmittingOrUploading) {
+      return;
+    }
     if (_titleController.text.trim().isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('దయచేసి వార్తకు శీర్షికను నమోదు చేయండి.')),
@@ -1226,7 +1232,8 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
                     elevation: 8,
                     shadowColor: AppColors.primary.withValues(alpha: 0.4),
                   ),
-                  onPressed: _checkingVerification ||
+                  onPressed: _restoringDraft ||
+                          _checkingVerification ||
                           _controller.isSubmittingOrUploading ||
                           _controller.isUploadRestricted ||
                           _controller.errorKind ==
@@ -1236,7 +1243,8 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      if (_controller.isSubmittingOrUploading) ...[
+                      if (_checkingVerification ||
+                          _controller.isSubmittingOrUploading) ...[
                         const SizedBox(
                             width: 16,
                             height: 16,
@@ -1327,6 +1335,11 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
     }
     if (AppState.instance.isUgcDailyLimitActive) {
       return 'రేపు మళ్లీ పోస్ట్ చేయండి';
+    }
+    if (c.hasUnconfirmedSubmission) {
+      return AppState.instance.language == 'Telugu'
+          ? 'సమర్పణను తనిఖీ చేయండి'
+          : 'Check previous submission';
     }
     if (c.submissionId != null && c.status == UgcUploadStatus.failed) {
       return 'మీడియా అప్‌లోడ్ మళ్లీ ప్రయత్నించండి';

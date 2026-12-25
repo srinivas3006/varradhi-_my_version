@@ -1,10 +1,13 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vaaradhi/controllers/ugc_controller.dart';
 import 'package:vaaradhi/core/utils/media_validator.dart';
+import 'package:vaaradhi/models/reporter_post.dart';
+import 'package:vaaradhi/models/submission_status.dart';
 import 'package:vaaradhi/models/ugc_draft.dart';
 import 'package:vaaradhi/repositories/ugc_draft_repository.dart';
 import 'package:vaaradhi/repositories/ugc_repository.dart';
@@ -14,6 +17,8 @@ import 'package:vaaradhi/state/app_state.dart';
 class FakeUgcRepository extends UgcRepository {
   bool submitShouldFail = false;
   bool uploadShouldFail = false;
+  bool submitTimesOut = false;
+  String? recoveredId;
   int submitCalls = 0;
   int uploadCalls = 0;
   String? lastSubmissionId;
@@ -21,6 +26,11 @@ class FakeUgcRepository extends UgcRepository {
   @override
   Future<Map<String, dynamic>> submitPost(Map<String, dynamic> data) async {
     submitCalls++;
+    if (submitTimesOut) {
+      throw DioException(
+          requestOptions: RequestOptions(path: '/submit'),
+          type: DioExceptionType.receiveTimeout);
+    }
     if (submitShouldFail) {
       throw Exception('Server rejected submission');
     }
@@ -30,6 +40,22 @@ class FakeUgcRepository extends UgcRepository {
       'upload_status': 'PENDING',
     };
   }
+
+  @override
+  Future<String?> findRecentSubmission({
+    required String title,
+    required DateTime since,
+    required PostType type,
+  }) async =>
+      recoveredId;
+
+  @override
+  Future<SubmissionStatus> getSubmissionStatus(String submissionId) async =>
+      SubmissionStatus.parse({
+        'submission_id': submissionId,
+        'title': 'Pending Report',
+        'can_upload_media': true,
+      });
 
   @override
   Future<Map<String, dynamic>> uploadMedia({
@@ -156,7 +182,8 @@ void main() {
     });
 
     test('Missing file returns invalid', () async {
-      final result = await MediaValidator.validateImage('${tempDir.path}/non_existent.jpg');
+      final result = await MediaValidator.validateImage(
+          '${tempDir.path}/non_existent.jpg');
       expect(result.isValid, isFalse);
       expect(result.errorMessage, contains('does not exist'));
     });
@@ -208,7 +235,8 @@ void main() {
       expect((await MediaValidator.validateVideo(mkv.path)).isValid, isFalse);
     });
 
-    test('Images batch validation handles multiple files and caps at 10', () async {
+    test('Images batch validation handles multiple files and caps at 10',
+        () async {
       final paths = <String>[];
       for (int i = 0; i < 5; i++) {
         final f = File('${tempDir.path}/img_$i.jpg');
@@ -254,7 +282,8 @@ void main() {
     });
 
     test('findMissingFiles identifies deleted local media', () async {
-      final existingFile = File('${tempDir.path}/exists.jpg')..writeAsBytesSync([1]);
+      final existingFile = File('${tempDir.path}/exists.jpg')
+        ..writeAsBytesSync([1]);
       final missingPath = '${tempDir.path}/deleted.jpg';
 
       final draft = UgcDraft(
@@ -470,7 +499,8 @@ void main() {
       expect(fakeRepo.submitCalls, equals(1));
     });
 
-    test('Upload cancellation sets status to cancelled and stops upload', () async {
+    test('Upload cancellation sets status to cancelled and stops upload',
+        () async {
       final fakeRepo = FakeUgcRepository();
       final controller = UgcController(ugcRepository: fakeRepo);
 
@@ -513,5 +543,65 @@ void main() {
       expect(results, contains(false));
       expect(fakeRepo.submitCalls, equals(1));
     });
+
+    for (final accepted in [true, false]) {
+      testWidgets(
+          'reopening after timeout preserves the draft (accepted=$accepted)',
+          (tester) async {
+        final context = await pumpContext(tester);
+        AppState.instance.language = 'English';
+        final repo = FakeUgcRepository()..submitTimesOut = true;
+        final first = UgcController(ugcRepository: repo);
+        final img = File('${tempDir.path}/recovery.jpg')
+          ..writeAsBytesSync([1, 2, 3]);
+        await UgcDraftRepository.instance.saveDraft(UgcDraft(
+          title: 'Pending Report',
+          description: 'Details',
+          category: 'Local',
+          type: 'IMAGE',
+          filePaths: [img.path],
+        ));
+        final reopened = UgcController(ugcRepository: repo);
+        await tester.runAsync(() async {
+          await first.checkForPendingDraft();
+          await first.restorePendingDraft();
+          expect(await first.submitNews(context), isFalse);
+          expect(
+              (await UgcDraftRepository.instance.loadDraft())
+                  ?.unconfirmedSubmitAt,
+              isNotNull);
+          first.dispose();
+          expect(await reopened.resumeUnfinishedUpload(), isTrue);
+        });
+        expect(reopened.selectedImagePaths, [img.path]);
+        repo.recoveredId = accepted ? 'reconciled-id' : null;
+        final outcome = Completer<bool>();
+        await tester.runAsync(() async {
+          unawaited(reopened.submitNews(context).then(outcome.complete));
+        });
+        if (accepted) {
+          for (var i = 0;
+              i < 60 && find.text('Continue').evaluate().isEmpty;
+              i++) {
+            await tester.pump(const Duration(milliseconds: 16));
+            await tester.runAsync(
+                () => Future<void>.delayed(const Duration(milliseconds: 10)));
+          }
+          await tester.tap(find.text('Continue'));
+          await tester.pumpAndSettle();
+        }
+        for (var i = 0; i < 60 && !outcome.isCompleted; i++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 10)));
+        }
+        expect(outcome.isCompleted, isTrue);
+        expect(await outcome.future, accepted);
+        expect(repo.submitCalls, 1);
+        expect(repo.uploadCalls, accepted ? 1 : 0);
+        if (!accepted) expect(reopened.hasUnconfirmedSubmission, isTrue);
+        reopened.dispose();
+      });
+    }
   });
 }

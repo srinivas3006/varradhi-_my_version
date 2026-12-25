@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:visibility_detector/visibility_detector.dart';
 import 'package:vaaradhi/core/ads/ad_event_queue.dart';
@@ -13,6 +13,7 @@ import 'package:vaaradhi/models/ad_banner.dart';
 import 'package:vaaradhi/repositories/ad_repository.dart';
 import 'package:vaaradhi/state/app_state.dart';
 import 'package:vaaradhi/widgets/ads/ad_viewability_detector.dart';
+import 'package:vaaradhi/widgets/ads/zone_ad_slot.dart';
 
 const _device = 'stable-reader';
 Map<String, dynamic> _offer(
@@ -135,6 +136,147 @@ void main() {
     expect(requests, hasLength(2));
     expect(requests.first.queryParameters['tracking_version'], 2);
   });
+
+  test('one route opportunity shares a pending and completed empty decision',
+      () async {
+    final started = Completer<void>();
+    final response = Completer<Object>();
+    var requests = 0;
+    final repo = AdRepository.test(dio: _dio((_) {
+      if (++requests == 1) {
+        started.complete();
+        return response.future;
+      }
+      return {
+        'should_show': true,
+        'ads': [_offer()]
+      };
+    }));
+    final route = Object();
+    Future<AdDecision> request(Object owner) => repo.decideOpportunity(
+        owner: owner, opportunity: 'article-1', placementZone: 'article_end');
+    final first = request(route);
+    await started.future;
+    final rebuilt = request(route);
+    response.complete({'should_show': false});
+    expect((await Future.wait([first, rebuilt])).map((r) => r.outcome),
+        everyElement(AdDecisionOutcome.empty));
+    expect((await request(route)).outcome, AdDecisionOutcome.empty);
+    expect(requests, 1);
+    expect((await request(Object())).outcome, AdDecisionOutcome.offer);
+    expect(requests, 2);
+  });
+
+  test('an article-end host rejects an incompatible 3D creative', () async {
+    final repo = AdRepository.test(
+        dio: _dio((_) => {
+              'should_show': true,
+              'ads': [
+                {..._offer(), 'ad_type': 'three_d'},
+              ],
+            }));
+    final decision = await repo.decideOpportunity(
+      owner: Object(),
+      opportunity: 'article-end',
+      placementZone: 'article_end',
+    );
+    expect(decision.outcome, AdDecisionOutcome.unsupported);
+    expect(decision.ad, isNull);
+  });
+
+  testWidgets('managed slot remount and resume share the pending decision',
+      (tester) async {
+    final dio = ApiClient.instance.dio;
+    final pending = Completer<void>();
+    var calls = 0;
+    final interceptor =
+        InterceptorsWrapper(onRequest: (options, handler) async {
+      if (options.path != '/api/v1/ads/decision/') {
+        handler.next(options);
+        return;
+      }
+      calls++;
+      await pending.future;
+      handler.resolve(Response(requestOptions: options, statusCode: 200, data: {
+        'data': {'should_show': false},
+        'errors': null,
+      }));
+    });
+    dio.interceptors.add(interceptor);
+    addTearDown(() {
+      if (!pending.isCompleted) pending.complete();
+      dio.interceptors.remove(interceptor);
+    });
+
+    var showing = true;
+    late StateSetter updateHost;
+    await tester.pumpWidget(MaterialApp(
+      home: StatefulBuilder(builder: (context, setState) {
+        updateHost = setState;
+        return showing
+            ? const ZoneAdSlot(
+                placementZone: 'article_end', exposureKey: 'fixture-story')
+            : const SizedBox.shrink();
+      }),
+    ));
+    for (var i = 0; i < 8 && calls == 0; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(calls, 1);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    updateHost(() => showing = false);
+    await tester.pump(const Duration(milliseconds: 16));
+    updateHost(() => showing = true);
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(calls, 1);
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(calls, 1);
+  }, skip: !AdRepository.managedDeliveryEnabled);
+
+  for (final outage in [502, 503, 504, null]) {
+    test(
+        'decision recovers at a later opportunity after ${outage ?? "offline"}',
+        () async {
+      var now = DateTime.utc(2026, 12, 8);
+      var requests = 0;
+      final repo = AdRepository.test(
+          now: () => now,
+          dio: _dio((options) {
+            if (++requests == 1) {
+              return DioException(
+                  requestOptions: options,
+                  type: outage == null
+                      ? DioExceptionType.connectionError
+                      : DioExceptionType.badResponse,
+                  response: outage == null
+                      ? null
+                      : Response(
+                          requestOptions: options,
+                          statusCode: outage,
+                          headers: Headers.fromMap({
+                            'retry-after': ['10']
+                          })));
+            }
+            return {
+              'should_show': true,
+              'ads': [_offer()]
+            };
+          }));
+      Future<AdDecision> request() => repo.decideOpportunity(
+          owner: Object(),
+          opportunity: 'article',
+          placementZone: 'article_end');
+      expect((await request()).outcome, AdDecisionOutcome.temporaryFailure);
+      now = now.add(const Duration(seconds: 1));
+      expect((await request()).outcome, AdDecisionOutcome.temporaryFailure);
+      expect(requests, 1);
+      now = now.add(const Duration(seconds: 10));
+      expect((await request()).outcome, AdDecisionOutcome.offer);
+      expect(requests, 2);
+    });
+  }
 
   test(
       'accepted duplicate impression precedes click-through and preserves identity',

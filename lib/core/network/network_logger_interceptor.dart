@@ -18,6 +18,12 @@ class NetworkLoggerInterceptor extends Interceptor {
     'secret',
     'installation_secret',
     'authorization',
+    'cookie',
+    'api_key',
+    'apikey',
+    'email',
+    'device_id',
+    'session_id',
   };
 
   @override
@@ -36,7 +42,11 @@ class NetworkLoggerInterceptor extends Interceptor {
     }
 
     // Feedback text is user-written and may contain private details.
-    if (options.data is Map<String, dynamic>) {
+    final path = options.uri.path;
+    if (options.data is Map<String, dynamic> &&
+        !path.startsWith('/api/v1/notifications/') &&
+        !path.startsWith('/api/v1/auth/') &&
+        !path.startsWith('/api/v1/ugc/')) {
       final requestBody = options.data as Map<String, dynamic>;
       final sanitizedData = options.path == '/api/v1/feedback/'
           ? {
@@ -101,9 +111,12 @@ class NetworkLoggerInterceptor extends Interceptor {
         durationMs != null ? '${durationMs}ms' : 'unknown duration';
 
     final path = err.requestOptions.uri.path;
-    final privateMessage = path.startsWith('/api/v1/polls/') ||
-        path == '/api/v1/auth/locations/guest/';
-    final message = privateMessage ? '' : ' | Message: ${LogSafe.scrub(err.message)}';
+    final privateMessage = path.startsWith('/api/v1/ugc/') ||
+        path.startsWith('/api/v1/polls/') ||
+        path.startsWith('/api/v1/notifications/') ||
+        path.startsWith('/api/v1/auth/');
+    final message =
+        privateMessage ? '' : ' | Message: ${LogSafe.scrub(err.message)}';
     debugPrint(
       '❌ [ERR] ${err.requestOptions.method.toUpperCase()} ${err.requestOptions.path} '
       '-> Status: $statusCode | Duration: $durationStr | Type: ${err.type}$message',

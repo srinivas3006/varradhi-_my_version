@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vaaradhi/core/navigation/notification_deep_link_resolver.dart';
 import 'package:vaaradhi/core/navigation/notification_navigation_gate.dart';

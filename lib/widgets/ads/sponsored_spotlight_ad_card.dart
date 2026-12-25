@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:ui';
 import 'package:flutter/foundation.dart' show kDebugMode;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -9,6 +9,7 @@ import '../../models/ad_banner.dart';
 import '../../services/ad_manager.dart';
 import 'ad_viewability_detector.dart';
 import 'full_screen_ad_image.dart';
+import 'four_face_ad_widget.dart';
 import 'video_ad_card.dart';
 
 /// Full-screen sponsored ad card for Spotlight mode.
@@ -56,8 +57,12 @@ class _SponsoredSpotlightAdCardState extends State<SponsoredSpotlightAdCard>
   /// A video ad's countdown follows the video (time left to play), not a
   /// clock: it holds while the video buffers or pauses and ends with it.
   /// Falls back to the clock if the video cannot be played.
+  bool get _usesFaceRenderer => widget.ad.isThreeD && !widget.ad.isVideo;
+
   bool get _followsVideo =>
-      widget.ad.videoUrl.trim().isNotEmpty && !_videoFailed;
+      !_usesFaceRenderer &&
+      widget.ad.videoUrl.trim().isNotEmpty &&
+      !_videoFailed;
   bool _videoFailed = false;
 
   /// The video failed with no poster before this page was reached: it is
@@ -107,9 +112,10 @@ class _SponsoredSpotlightAdCardState extends State<SponsoredSpotlightAdCard>
     WidgetsBinding.instance.addObserver(this);
     // Timed ads count down on Skip: full-screen, interstitial and video
     // (display_duration_seconds; 0 means no timer).
-    _secondsRemaining = (widget.ad.isInterstitial ||
-            widget.ad.isFullScreen ||
-            widget.ad.videoUrl.trim().isNotEmpty)
+    _secondsRemaining = (!_usesFaceRenderer &&
+            (widget.ad.isInterstitial ||
+                widget.ad.isFullScreen ||
+                widget.ad.videoUrl.trim().isNotEmpty))
         ? widget.durationSeconds
         : 0;
     _startCountdown();
@@ -221,38 +227,48 @@ class _SponsoredSpotlightAdCardState extends State<SponsoredSpotlightAdCard>
   Widget build(BuildContext context) {
     final topPadding = MediaQuery.of(context).padding.top;
 
-    return AdViewabilityDetector(
-      ad: widget.ad,
-      placementZone: widget.placementZone,
-      active: widget.active,
-      exposureKey: widget.exposureKey ?? widget.ad.id,
-      child: Container(
-        width: double.infinity,
-        height: double.infinity,
-        color:
-            Colors.black, // Opaque black prevents background news text overlap
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            // Blurred, darkened copy of the creative, so the bars left by
-            // BoxFit.contain read as deliberate rather than as the ad having
-            // failed to load. Cropping this is fine: it is decoration.
-            if (widget.ad.imageUrl.isNotEmpty)
-              IgnorePointer(
-                child: ImageFiltered(
-                  imageFilter: ImageFilter.blur(sigmaX: 32, sigmaY: 32),
-                  child: CachedNetworkImage(
-                    imageUrl: widget.ad.imageUrl,
-                    fit: BoxFit.cover,
-                    color: Colors.black.withValues(alpha: 0.55),
-                    colorBlendMode: BlendMode.darken,
-                    placeholder: (_, __) => const SizedBox.shrink(),
-                    errorWidget: (_, __, ___) => const SizedBox.shrink(),
-                  ),
+    final card = Container(
+      width: double.infinity,
+      height: double.infinity,
+      color: Colors.black, // Opaque black prevents background news text overlap
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          // Blurred, darkened copy of the creative, so the bars left by
+          // BoxFit.contain read as deliberate rather than as the ad having
+          // failed to load. Cropping this is fine: it is decoration.
+          if (!_usesFaceRenderer && widget.ad.imageUrl.isNotEmpty)
+            IgnorePointer(
+              child: ImageFiltered(
+                imageFilter: ImageFilter.blur(sigmaX: 32, sigmaY: 32),
+                child: CachedNetworkImage(
+                  imageUrl: widget.ad.imageUrl,
+                  fit: BoxFit.cover,
+                  color: Colors.black.withValues(alpha: 0.55),
+                  colorBlendMode: BlendMode.darken,
+                  placeholder: (_, __) => const SizedBox.shrink(),
+                  errorWidget: (_, __, ___) => const SizedBox.shrink(),
                 ),
               ),
+            ),
 
-            // Ad Creative / Media Frame
+          // Ad Creative / Media Frame
+          if (_usesFaceRenderer)
+            FourFaceAdWidget(
+              ad: widget.ad,
+              exposureKey: widget.exposureKey ?? widget.ad.id,
+              showDisclosure: false,
+              active: widget.active,
+              placementZone: widget.placementZone,
+              onUnavailable: () {
+                if (widget.active) {
+                  _handleClose(isManualDismiss: false);
+                } else {
+                  _skipWhenReached = true;
+                }
+              },
+            )
+          else
             GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: _handleAdTap,
@@ -304,111 +320,118 @@ class _SponsoredSpotlightAdCardState extends State<SponsoredSpotlightAdCard>
               ),
             ),
 
-            // Ad disclosure. Deliberately smaller and quieter than the old
-            // "📢 SPONSORED" pill — the industry convention, and what the
-            // reference app uses — but still opaque-backed, white on black
-            // and always on top of the creative, so it stays legible on any
-            // artwork. It is a disclosure, not decoration: it must never be
-            // possible for a creative to hide it.
-            //
-            // Kept top-LEFT rather than top-right as in the reference, since
-            // the skip/close control already owns the top-right corner and
-            // overlapping the two would obscure both.
-            Positioned(
-              top: topPadding + 14,
-              left: 16,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(4),
-                child: BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: 8, sigmaY: 8),
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.62),
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          'Ad',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 0.2,
-                          ),
+          // Ad disclosure. Deliberately smaller and quieter than the old
+          // "📢 SPONSORED" pill — the industry convention, and what the
+          // reference app uses — but still opaque-backed, white on black
+          // and always on top of the creative, so it stays legible on any
+          // artwork. It is a disclosure, not decoration: it must never be
+          // possible for a creative to hide it.
+          //
+          // Kept top-LEFT rather than top-right as in the reference, since
+          // the skip/close control already owns the top-right corner and
+          // overlapping the two would obscure both.
+          Positioned(
+            top: topPadding + 14,
+            left: 16,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 8, sigmaY: 8),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.62),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        'Ad',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.2,
                         ),
-                        SizedBox(width: 3),
-                        Icon(Icons.info_outline,
-                            color: Colors.white70, size: 11),
-                      ],
-                    ),
+                      ),
+                      SizedBox(width: 3),
+                      Icon(Icons.info_outline, color: Colors.white70, size: 11),
+                    ],
                   ),
                 ),
               ),
             ),
+          ),
 
-            // Top-Right: Frosted Countdown & Dismiss Pill
-            Positioned(
-              top: topPadding + 14,
-              right: 16,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(24),
-                child: BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.6),
-                      borderRadius: BorderRadius.circular(24),
-                      border: Border.all(color: Colors.white24, width: 0.8),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 6),
-                          child: Text(
-                            _secondsRemaining > 0
-                                ? 'Skip $_secondsRemaining'
-                                : 'Skip',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w800,
-                            ),
+          // Top-Right: Frosted Countdown & Dismiss Pill
+          Positioned(
+            top: topPadding + 14,
+            right: 16,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(24),
+              child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.6),
+                    borderRadius: BorderRadius.circular(24),
+                    border: Border.all(color: Colors.white24, width: 0.8),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: Text(
+                          _secondsRemaining > 0
+                              ? 'Skip $_secondsRemaining'
+                              : 'Skip',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w800,
                           ),
                         ),
-                        const SizedBox(width: 4),
-                        InkWell(
-                          onTap: _handleClose,
-                          borderRadius: BorderRadius.circular(16),
-                          child: Container(
-                            width: 28,
-                            height: 28,
-                            decoration: const BoxDecoration(
-                              color: Colors.white24,
-                              shape: BoxShape.circle,
-                            ),
-                            child: const Icon(
-                              Icons.close_rounded,
-                              color: Colors.white,
-                              size: 17,
-                            ),
+                      ),
+                      const SizedBox(width: 4),
+                      InkWell(
+                        onTap: _handleClose,
+                        borderRadius: BorderRadius.circular(16),
+                        child: Container(
+                          width: 28,
+                          height: 28,
+                          decoration: const BoxDecoration(
+                            color: Colors.white24,
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Icon(
+                            Icons.close_rounded,
+                            color: Colors.white,
+                            size: 17,
                           ),
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ),
               ),
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
+    return _usesFaceRenderer
+        ? card
+        : AdViewabilityDetector(
+            ad: widget.ad,
+            placementZone: widget.placementZone,
+            active: widget.active,
+            exposureKey: widget.exposureKey ?? widget.ad.id,
+            child: card,
+          );
   }
 }

@@ -1,4 +1,6 @@
-import 'package:flutter/material.dart';
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import '../services/api_service.dart';
 import '../services/notification_service.dart';
@@ -17,23 +19,21 @@ class NotificationSettingsScreen extends StatefulWidget {
 class _NotificationSettingsScreenState
     extends State<NotificationSettingsScreen> {
   bool _isLoading = true;
-  bool _isSaving = false;
-  bool _saveAgain = false;
-
-  // Preferences state
-  bool _enabled = AppState.instance.pushNotificationsEnabled;
-  String _contentLanguage = 'te';
-  bool _articles = true;
-  bool _posters = true;
-  bool _quotes = true;
-  bool _ugc = true;
-  bool _breakingNews = true;
-  bool _liveNews = true;
-  bool _localNews = true;
-  bool _sports = true;
-  bool _politics = true;
-  bool _entertainment = true;
-  bool _business = true;
+  final _confirmed = <String, Object>{
+    'enabled': AppState.instance.pushNotificationsEnabled,
+    'content_language': 'te',
+    'breaking_news': true,
+    'live_news': true,
+    'local_news': true,
+    'sports': true,
+    'politics': true,
+    'entertainment': true,
+    'business': true,
+  };
+  final _pending = <String, Object>{};
+  final _revisions = <String, int>{};
+  T _value<T>(String field) => (_pending[field] ?? _confirmed[field]) as T;
+  bool get _enabled => _value<bool>('enabled');
   String _quietHoursStart = '22:00:00';
   String _quietHoursEnd = '06:00:00';
 
@@ -61,21 +61,16 @@ class _NotificationSettingsScreenState
       final prefs = await ApiService.instance.getNotificationPreferences();
       if (prefs != null && mounted) {
         setState(() {
-          // Off on this phone counts as off, whatever the account says.
-          _enabled = (prefs['enabled'] ?? true) &&
+          for (final field in _confirmed.keys.toList()) {
+            final value = prefs[field];
+            if (field == 'content_language') {
+              if (value == 'en' || value == 'te') _confirmed[field] = value;
+            } else if (value is bool) {
+              _confirmed[field] = value;
+            }
+          }
+          _confirmed['enabled'] = _confirmed['enabled'] == true &&
               AppState.instance.pushNotificationsEnabled;
-          _contentLanguage = prefs['content_language']?.toString() ?? 'te';
-          _articles = prefs['articles'] ?? true;
-          _posters = prefs['posters'] ?? true;
-          _quotes = prefs['quotes'] ?? true;
-          _ugc = prefs['ugc'] ?? true;
-          _breakingNews = prefs['breaking_news'] ?? true;
-          _liveNews = prefs['live_news'] ?? true;
-          _localNews = prefs['local_news'] ?? true;
-          _sports = prefs['sports'] ?? true;
-          _politics = prefs['politics'] ?? true;
-          _entertainment = prefs['entertainment'] ?? true;
-          _business = prefs['business'] ?? true;
           _quietHoursStart =
               prefs['quiet_hours_start']?.toString() ?? '22:00:00';
           _quietHoursEnd = prefs['quiet_hours_end']?.toString() ?? '06:00:00';
@@ -92,56 +87,41 @@ class _NotificationSettingsScreenState
     }
   }
 
-  Future<void> _savePreferences() async {
-    if (!AppState.instance.isLoggedIn) return;
-    if (_isSaving) {
-      // Changed while the last one was saving: save the latest after it.
-      _saveAgain = true;
-      return;
-    }
-
-    setState(() => _isSaving = true);
+  Future<void> _savePreference(String field, Object value) async {
+    final app = AppState.instance;
+    if (!app.isLoggedIn || _value<Object>(field) == value) return;
+    final revision = (_revisions[field] ?? 0) + 1;
+    setState(() {
+      _revisions[field] = revision;
+      _pending[field] = value;
+    });
     HapticFeedback.lightImpact();
 
-    final payload = {
-      'enabled': _enabled,
-      'content_language': _contentLanguage,
-      'articles': _articles,
-      'posters': _posters,
-      'quotes': _quotes,
-      'ugc': _ugc,
-      'breaking_news': _breakingNews,
-      'live_news': _liveNews,
-      'local_news': _localNews,
-      'sports': _sports,
-      'politics': _politics,
-      'entertainment': _entertainment,
-      'business': _business,
-      'quiet_hours_start': _quietHoursStart,
-      'quiet_hours_end': _quietHoursEnd,
-      'timezone': 'Asia/Kolkata',
-      'snoozed_until': null,
-    };
-
+    final session = app.sessionId;
+    final user = app.userId;
     final success =
-        await ApiService.instance.updateNotificationPreferences(payload);
-    _isSaving = false;
-    if (_saveAgain) {
-      _saveAgain = false;
-      return _savePreferences();
+        await ApiService.instance.updateNotificationPreferences({field: value});
+    if (!app.isLoggedIn || app.sessionId != session || app.userId != user) {
+      return;
     }
-    if (mounted) {
-      setState(() {});
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(success
-              ? 'నోటిఫికేషన్ సెట్టింగ్‌లు నవీకరించబడ్డాయి'
-              : 'సెట్టింగ్‌లు సేవ్ కాలేదు. మళ్లీ ప్రయత్నించండి.'),
-          backgroundColor: success ? Colors.green.shade700 : AppColors.primary,
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
+    if (success) {
+      _confirmed[field] = value;
+      if (field == 'enabled') {
+        unawaited(NotificationService.instance
+            .setPushEnabled(value as bool, syncAccount: false));
+      }
     }
+    if (!mounted || _revisions[field] != revision) return;
+    setState(() => _pending.remove(field));
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(success
+            ? 'నోటిఫికేషన్ సెట్టింగ్‌లు నవీకరించబడ్డాయి'
+            : 'సెట్టింగ్‌లు సేవ్ కాలేదు. మళ్లీ ప్రయత్నించండి.'),
+        backgroundColor: success ? Colors.green.shade700 : AppColors.primary,
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
   }
 
   @override
@@ -209,7 +189,7 @@ class _NotificationSettingsScreenState
                     MaterialPageRoute(
                         builder: (_) => const AccountLoginScreen()),
                   );
-                  _loadPreferences();
+                  if (mounted) _loadPreferences();
                 },
                 style: ElevatedButton.styleFrom(
                   backgroundColor: AppColors.primary,
@@ -260,12 +240,7 @@ class _NotificationSettingsScreenState
               ),
               value: _enabled,
               activeTrackColor: AppColors.primary,
-              onChanged: (val) {
-                setState(() => _enabled = val);
-                NotificationService.instance
-                    .setPushEnabled(val, syncAccount: false);
-                _savePreferences();
-              },
+              onChanged: (val) => _savePreference('enabled', val),
             ),
           ),
           const SizedBox(height: 20),
@@ -279,36 +254,27 @@ class _NotificationSettingsScreenState
                 _buildSwitchTile(
                   'బ్రేకింగ్ న్యూస్',
                   'ముఖ్యమైన అత్యవసర మరియు ప్రధాన వార్తల నోటిఫికేషన్‌లు',
-                  _breakingNews,
+                  _value<bool>('breaking_news'),
                   _enabled,
-                  (val) {
-                    setState(() => _breakingNews = val);
-                    _savePreferences();
-                  },
+                  (val) => _savePreference('breaking_news', val),
                   isDark,
                 ),
                 const Divider(height: 1),
                 _buildSwitchTile(
                   'లైవ్ న్యూస్ ప్రసారాలు',
                   'ప్రత్యక్ష కవరేజ్ లేదా ముఖ్య సంఘటనలు ప్రారంభమైనప్పుడు హెచ్చరికలు',
-                  _liveNews,
+                  _value<bool>('live_news'),
                   _enabled,
-                  (val) {
-                    setState(() => _liveNews = val);
-                    _savePreferences();
-                  },
+                  (val) => _savePreference('live_news', val),
                   isDark,
                 ),
                 const Divider(height: 1),
                 _buildSwitchTile(
                   'స్థానిక వార్తలు & ప్రాంతీయ హెచ్చరికలు',
                   'మీ జిల్లా, మండలం మరియు గ్రామం నుంచి తాజా వార్తలు',
-                  _localNews,
+                  _value<bool>('local_news'),
                   _enabled,
-                  (val) {
-                    setState(() => _localNews = val);
-                    _savePreferences();
-                  },
+                  (val) => _savePreference('local_news', val),
                   isDark,
                 ),
               ],
@@ -325,39 +291,53 @@ class _NotificationSettingsScreenState
                 _buildSwitchTile(
                     'రాజకీయాలు',
                     'రాజకీయ వార్తలు, ప్రభుత్వ విధానాలు మరియు ఎన్నికల సమాచారం',
-                    _politics,
-                    _enabled, (val) {
-                  setState(() => _politics = val);
-                  _savePreferences();
-                }, isDark),
+                    _value<bool>('politics'),
+                    _enabled,
+                    (val) => _savePreference('politics', val),
+                    isDark),
                 const Divider(height: 1),
                 _buildSwitchTile(
                     'క్రీడలు',
                     'క్రికెట్ మ్యాచ్‌లు, స్కోర్లు మరియు టోర్నమెంట్ వార్తలు',
-                    _sports,
-                    _enabled, (val) {
-                  setState(() => _sports = val);
-                  _savePreferences();
-                }, isDark),
+                    _value<bool>('sports'),
+                    _enabled,
+                    (val) => _savePreference('sports', val),
+                    isDark),
                 const Divider(height: 1),
                 _buildSwitchTile(
                     'వినోదం',
                     'సినిమా వార్తలు, రివ్యూలు మరియు సెలబ్రిటీ అప్‌డేట్స్',
-                    _entertainment,
-                    _enabled, (val) {
-                  setState(() => _entertainment = val);
-                  _savePreferences();
-                }, isDark),
+                    _value<bool>('entertainment'),
+                    _enabled,
+                    (val) => _savePreference('entertainment', val),
+                    isDark),
                 const Divider(height: 1),
                 _buildSwitchTile(
                     'వ్యాపారం & ఫైనాన్స్',
                     'స్టాక్ మార్కెట్, ఆర్థిక వ్యవస్థ మరియు వ్యాపార వార్తలు',
-                    _business,
-                    _enabled, (val) {
-                  setState(() => _business = val);
-                  _savePreferences();
-                }, isDark),
+                    _value<bool>('business'),
+                    _enabled,
+                    (val) => _savePreference('business', val),
+                    isDark),
               ],
+            ),
+          ),
+          const SizedBox(height: 20),
+
+          _buildCard(
+            isDark,
+            child: ListTile(
+              title: const Text('వార్తల భాష'),
+              trailing: DropdownButton<String>(
+                value: _value<String>('content_language'),
+                items: const [
+                  DropdownMenuItem(value: 'te', child: Text('తెలుగు')),
+                  DropdownMenuItem(value: 'en', child: Text('English')),
+                ],
+                onChanged: (value) {
+                  if (value != null) _savePreference('content_language', value);
+                },
+              ),
             ),
           ),
           const SizedBox(height: 20),
@@ -451,7 +431,7 @@ class _NotificationSettingsScreenState
       ),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(16),
-        child: child,
+        child: Material(type: MaterialType.transparency, child: child),
       ),
     );
   }

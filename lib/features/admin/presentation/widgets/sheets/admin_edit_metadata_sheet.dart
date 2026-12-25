@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../../../data/models/admin_ugc_options.dart';
 import '../../controllers/admin_ugc_detail_controller.dart';
 import '../../theme/admin_colors.dart';

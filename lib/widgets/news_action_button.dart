@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Which action a [NewsActionButton] is: decides its colour and its tap
 /// animation (pastel action-button design, Oct 2026).

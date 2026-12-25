@@ -4,8 +4,9 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:google_fonts/google_fonts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vaaradhi/core/network/dio_client.dart';
 import 'package:vaaradhi/models/poll.dart';
@@ -75,6 +76,10 @@ class _Adapter implements HttpClientAdapter {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(() async {
+    // Load the poll headline before attaching text renderers to the test tree.
+    await GoogleFonts.pendingFonts([GoogleFonts.ramabhadra()]);
+  });
   final exposure = PollExposure.instance;
 
   setUp(() {

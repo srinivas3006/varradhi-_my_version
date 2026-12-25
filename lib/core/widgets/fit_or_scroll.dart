@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Centres its child while the page has room for it, and scrolls only when it
 /// genuinely does not fit.

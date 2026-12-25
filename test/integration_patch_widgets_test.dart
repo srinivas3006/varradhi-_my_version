@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:visibility_detector/visibility_detector.dart';
 import 'package:vaaradhi/core/ads/ad_event_queue.dart';
@@ -45,7 +45,10 @@ void main() {
     adapter = _AdAdapter();
     ApiClient.instance.dio.httpClientAdapter = adapter;
     AppState.instance.deviceId = 'stable-installation';
-    AppState.instance.sessionId = 'existing-session';
+    AppState.instance
+      ..isLoggedIn = true
+      ..authToken = 'test-access'
+      ..sessionId = 'existing-session';
     AdEventQueue.instance.reset();
     AdManager.instance.resetSession();
     VisibilityDetectorController.instance.updateInterval = Duration.zero;

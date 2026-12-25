@@ -1,30 +1,20 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:uuid/uuid.dart';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/news_article.dart';
+import '../core/network/retry_after.dart';
 import '../state/app_state.dart';
 import 'api_service.dart';
 import 'dio_client.dart';
 
-/// Content analytics for desk articles and citizen (UGC) news — Vaaradhi APK
-/// analytics handover.
-///
-/// Events are written to a small queue on the phone and sent in bulk to
-/// `POST /api/v1/analytics/events/bulk/` (at most 100 per request) without
-/// ever blocking the screen:
-///  * removed only after 202 Accepted — never resent after it;
-///  * 400: that batch is dropped (resending it can never succeed, and kept
-///    it blocked every later event);
-///  * 429: kept, next try after a minute;
-///  * network, 401, 5xx: kept, retried after 5 s, 15 s, 60 s, then when the
-///    app returns to the foreground;
-///  * 403: kept until the app is next opened;
-///  * one flush at a time.
+/// Persistent, single-flight delivery. Rejected rows are kept separately
+/// so they cannot block later batches or be retried on every resume.
 class AnalyticsQueue with WidgetsBindingObserver {
   AnalyticsQueue._({Dio? dio}) : _dioOverride = dio;
   static final AnalyticsQueue instance = AnalyticsQueue._();
@@ -35,7 +25,7 @@ class AnalyticsQueue with WidgetsBindingObserver {
   static const defaultEndpoint = '/api/v1/analytics/events/bulk/';
   static const _prefsKey = 'analytics_event_queue_v1';
   static const _maxQueued = 500;
-  static const maxBatch = 100;
+  static const maxBatch = 50;
   static const _flushAt = 20;
 
   /// Sent shortly after an event so it reaches the dashboard soon, while
@@ -62,6 +52,7 @@ class AnalyticsQueue with WidgetsBindingObserver {
     'video_progress',
     'video_complete',
     // Sent only after the comment API succeeded.
+    'comment_published',
     'comment_created',
     'comment_reply_created',
     'comment_deleted',
@@ -71,6 +62,18 @@ class AnalyticsQueue with WidgetsBindingObserver {
   /// Events about the app rather than one story: no article_id or
   /// submission_id (backend analytics handover, Oct 2026).
   static const appEvents = {
+    'notification_delivered',
+    'notification_opened',
+    'notification_dismissed',
+    'recommendation_impression',
+    'recommendation_click',
+    'recommendation_dwell',
+    'ad_impression',
+    'ad_viewability',
+    'ad_click',
+    'ad_dismiss',
+    'ad_skip',
+    'ad_hide',
     'search_query',
     'feed_refresh',
   };
@@ -83,7 +86,24 @@ class AnalyticsQueue with WidgetsBindingObserver {
   final List<Map<String, dynamic>> _queue = [];
   bool _loaded = false;
   bool _started = false;
-  bool _flushing = false;
+  Future<void>? _loading;
+  final _rejected = <Map<String, dynamic>>[];
+  static const quarantineKey = 'analytics_quarantine_v1';
+  DateTime? _retryAfter;
+  bool _paused = false;
+  static const _retryKey = 'analytics_retry_after_v1';
+
+  void networkAvailable() {
+    if (_paused && _failures >= retryDelays.length) {
+      _paused = false;
+      _failures = 0;
+      unawaited(flush());
+    }
+  }
+
+  static String _newId() => const Uuid().v4();
+
+  static final _anonymousSession = _newId();
   int _failures = 0;
   Timer? _timer;
 
@@ -107,7 +127,10 @@ class AnalyticsQueue with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       // Back in the foreground: the "later retries" point.
-      _failures = 0;
+      if (_paused) {
+        _paused = false;
+        _failures = 0;
+      }
       unawaited(flush());
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
@@ -115,40 +138,67 @@ class AnalyticsQueue with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _ensureLoaded() async {
+  Future<void> _ensureLoaded() => _loading ??= _load();
+
+  void _reject(Map<String, dynamic> event, String reason) {
+    _rejected.add({'reason': reason, 'event': event});
+    if (_rejected.length > 100) _rejected.removeAt(0);
+  }
+
+  Future<void> _load() async {
     if (_loaded) return;
-    _loaded = true;
     try {
       final prefs = await SharedPreferences.getInstance();
+      final retryAt = prefs.getInt(_retryKey);
+      if (retryAt != null) {
+        _retryAfter = DateTime.fromMillisecondsSinceEpoch(retryAt);
+      }
+      final previous = prefs.getString(quarantineKey);
+      if (previous != null) {
+        try {
+          _rejected.addAll((jsonDecode(previous) as List)
+              .whereType<Map<String, dynamic>>()
+              .take(100));
+        } catch (_) {}
+      }
       final raw = prefs.getString(_prefsKey);
       if (raw == null) return;
-      final list = jsonDecode(raw);
-      if (list is List) {
-        _queue.insertAll(
-            0,
-            list
-                .whereType<Map>()
-                .map((m) => Map<String, dynamic>.from(m))
-                // Events an older app version queued that the backend
-                // rejects would block the queue again.
-                .where(_isValid));
+      final seen = <String>{};
+      for (final event
+          in (jsonDecode(raw) as List).whereType<Map<String, dynamic>>()) {
+        if (!_normalize(event) ||
+            !seen.add(event['event_id'].toString().toLowerCase())) {
+          _reject(event, 'invalid_or_duplicate_offline_event');
+        } else {
+          _queue.add(event);
+        }
       }
+      await _save();
     } catch (_) {
-      // A corrupt queue is not worth crashing for; start fresh.
+      debugPrint('[Analytics] Unable to restore offline queue');
+    } finally {
+      _loaded = true;
     }
   }
 
   Future<void> _save() async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      final rejected = jsonEncode(_rejected);
+      if (_rejected.isNotEmpty && prefs.getString(quarantineKey) != rejected) {
+        await prefs.setString(quarantineKey, rejected);
+      }
       await prefs.setString(_prefsKey, jsonEncode(_queue));
-    } catch (_) {}
+    } catch (_) {
+      debugPrint('[Analytics] Offline queue persistence failed');
+    }
   }
 
   static String get _sessionId {
     final session = AppState.instance.sessionId;
-    if (session != null && session.isNotEmpty) return session;
-    return AppState.instance.deviceId;
+    if (session != null && session.trim().isNotEmpty) return session.trim();
+    final device = AppState.instance.deviceId.trim();
+    return device.isEmpty ? _anonymousSession : device;
   }
 
   static final _uuid = RegExp(
@@ -172,14 +222,44 @@ class AnalyticsQueue with WidgetsBindingObserver {
     return const {'te', 'en', 'hi', 'ta'}.contains(language) ? language : null;
   }
 
-  static bool _isValid(Map<String, dynamic> e) {
-    final hasArticle = e['article_id'] != null;
-    final hasSubmission = e['submission_id'] != null;
-    if (appEvents.contains(e['event_type'])) {
-      return !hasArticle && !hasSubmission;
+  static bool _normalize(Map<String, dynamic> e) {
+    final type = e['event_type'];
+    if (!appEvents.contains(type) && !contentEvents.contains(type)) {
+      return false;
     }
-    if (!contentEvents.contains(e['event_type'])) return false;
-    return hasArticle != hasSubmission;
+    for (final key in [
+      'article_id',
+      'submission_id',
+      'notification_id',
+      'ad_id',
+      'guest_id'
+    ]) {
+      if (!_uuid.hasMatch(e[key]?.toString().trim() ?? '')) {
+        e.remove(key);
+      } else {
+        e[key] = e[key].toString().trim();
+      }
+    }
+    final targets =
+        [e['article_id'], e['submission_id']].whereType<String>().length;
+    if (targets > 1 || (contentEvents.contains(type) && targets != 1)) {
+      return false;
+    }
+    if (!_uuid.hasMatch(e['event_id']?.toString() ?? '')) {
+      e['event_id'] = _newId();
+    }
+    if ((e['session_id']?.toString().trim() ?? '').isEmpty) {
+      e['session_id'] = _sessionId;
+    }
+    for (final key in ['scroll_depth', 'dwell_seconds']) {
+      final value = int.tryParse(e[key].toString());
+      if (value == null) {
+        e.remove(key);
+      } else {
+        e[key] = value.clamp(0, key == 'scroll_depth' ? 100 : maxDwellSeconds);
+      }
+    }
+    return true;
   }
 
   Map<String, dynamic> _base(String eventType) {
@@ -196,11 +276,13 @@ class AnalyticsQueue with WidgetsBindingObserver {
   Future<void> _enqueue(Map<String, dynamic> event) async {
     // Queued at once (before any await) once the stored queue is loaded.
     if (!_loaded) await _ensureLoaded();
+    if (!_normalize(event)) return;
     _queue.add(event);
     if (_queue.length > _maxQueued) {
       _queue.removeRange(0, _queue.length - _maxQueued); // drop oldest
     }
     await _save();
+    if (_retryAfter != null || _paused) return;
     if (_queue.length >= _flushAt) {
       unawaited(flush());
     } else {
@@ -244,35 +326,41 @@ class AnalyticsQueue with WidgetsBindingObserver {
   /// `submission_id` (citizen news) or `article_id`, so the dashboard can
   /// tie the open to the story.
   Future<void> notificationOpened(String notificationId,
-      {Map<String, dynamic>? payload, int attempt = 0}) async {
+      {Map<String, dynamic>? payload, int attempt = 0, String? eventId}) async {
     final id = notificationId.trim();
     if (!_uuid.hasMatch(id)) return; // device-only ids (push_…) are not sent
     final guestId = AppState.instance.deviceId;
     final content = notificationContentId(payload);
+    eventId ??= _newId();
     int? status;
+    Duration? rateLimit;
     try {
       final r = await _dio.post(
         singleEndpoint,
         data: {
           'event_type': 'notification_opened',
+          'event_id': eventId,
           'notification_id': id,
           if (content != null) content.key: content.value,
-          if (guestId.isNotEmpty) 'guest_id': guestId,
+          if (_uuid.hasMatch(guestId)) 'guest_id': guestId,
           'session_id': _sessionId,
           'device_type': ApiService.deviceType,
         },
-        options: Options(validateStatus: (_) => true),
       );
       status = r.statusCode;
+      if (status == 429) rateLimit = _retryDelay(r);
+    } on DioException catch (e) {
+      status = e.response?.statusCode;
+      if (status == 429) rateLimit = _retryDelay(e.response);
     } catch (_) {
       status = null;
     }
     final retry = status == null || status >= 500 || status == 429;
     if (retry && attempt < retryDelays.length && timersEnabled) {
       Timer(
-          retryDelays[attempt],
-          () => unawaited(
-              notificationOpened(id, payload: payload, attempt: attempt + 1)));
+          rateLimit ?? retryDelays[attempt],
+          () => unawaited(notificationOpened(id,
+              payload: payload, eventId: eventId, attempt: attempt + 1)));
     }
   }
 
@@ -324,63 +412,124 @@ class AnalyticsQueue with WidgetsBindingObserver {
 
   Future<void> _flush() async {
     await _ensureLoaded();
-    if (_flushing || _queue.isEmpty) return;
-    _flushing = true;
-    _timer?.cancel();
-    try {
-      while (_queue.isNotEmpty) {
-        final batch = _queue.take(maxBatch).toList();
-        int? status;
-        try {
-          final response = await _dio.post(
-            endpoint,
-            data: {'events': batch},
-            options: Options(validateStatus: (_) => true),
-          );
-          status = response.statusCode;
-        } catch (e) {
-          status = null; // offline / timeout
-        }
-
-        if (status == 202 || status == 200 || status == 201) {
-          // Accepted: these are never sent again.
-          _queue.removeRange(0, batch.length);
-          _failures = 0;
-          await _save();
-          continue;
-        }
-        if (status == 400 || status == 413 || status == 422) {
-          // This batch can never succeed; drop it so the rest can go.
-          debugPrint('[Analytics] batch rejected ($status), dropped');
-          _queue.removeRange(0, batch.length);
-          await _save();
-          continue;
-        }
-        if (status == 403) {
-          // Not until authorization changes (next app start).
-          break;
-        }
-        if (status == 429) {
-          _schedule(retryDelays.last);
-          break;
-        }
-        // Network, 401 (the client refreshes the token), 5xx: back off.
-        if (_failures < retryDelays.length) {
-          _schedule(retryDelays[_failures]);
-        }
-        _failures++;
-        break;
-      }
-    } finally {
-      _flushing = false;
+    if (_paused || _queue.isEmpty) return;
+    final remaining = _retryAfter?.difference(DateTime.now());
+    if (remaining != null && remaining > Duration.zero) {
+      _schedule(remaining);
+      return;
     }
+    if (_retryAfter != null) {
+      _retryAfter = null;
+      try {
+        await (await SharedPreferences.getInstance()).remove(_retryKey);
+      } catch (_) {}
+    }
+    _timer?.cancel();
+    var batch = _queue.take(maxBatch).toList();
+    while (batch.isNotEmpty) {
+      Response<dynamic>? response;
+      try {
+        response = await _dio
+            .post(endpoint, data: {'allow_partial': true, 'events': batch});
+      } on DioException catch (e) {
+        response = e.response;
+      } catch (_) {
+        // Transport unavailable.
+      }
+      final status = response?.statusCode;
+      if (const {200, 201, 202}.contains(status)) {
+        // Indexes refer to the posted snapshot, even when more events arrived.
+        // A partial 202 is final. Never retry its accepted rows.
+        final body = response?.data;
+        final data = body is Map ? body['data'] : null;
+        if (data is Map) {
+          final indexes = data['invalid_indexes'];
+          final rejected =
+              indexes is List ? indexes.whereType<int>().toSet() : <int>{};
+          final inconsistent = rejected
+                  .any((i) => i < 0 || i >= batch.length) ||
+              (indexes != null &&
+                  (indexes is! List || rejected.length != indexes.length)) ||
+              (data['status'] == 'partially_accepted' && rejected.isEmpty) ||
+              (data['accepted_count'] != null &&
+                  data['accepted_count'] != batch.length - rejected.length) ||
+              (data['rejected_count'] != null &&
+                  data['rejected_count'] != rejected.length);
+          if (inconsistent) {
+            for (final event in batch) {
+              _reject(event, 'ambiguous_acceptance_needs_review');
+            }
+          } else {
+            for (final index in rejected) {
+              _reject(batch[index], 'partial_rejection');
+            }
+          }
+        }
+        _queue.removeWhere(batch.toSet().contains);
+        _failures = 0;
+        await _save();
+        batch = _queue.take(maxBatch).toList();
+        continue;
+      }
+      if (status == 400 || status == 413 || status == 422) {
+        final body = response?.data;
+        final errors = body is Map ? body['errors'] : null;
+        final details = errors is Map ? errors['details'] : null;
+        final raw =
+            details is Map && details['error_code'] == 'INVALID_ANALYTICS_BATCH'
+                ? details['invalid_indexes']
+                : null;
+        final indexed = raw is List &&
+            raw.isNotEmpty &&
+            raw.every((i) => i is int && i >= 0 && i < batch.length);
+        final valid = <Map<String, dynamic>>[];
+        for (var i = 0; i < batch.length; i++) {
+          if (indexed && !raw.contains(i)) {
+            valid.add(batch[i]);
+          } else {
+            _reject(batch[i],
+                indexed ? 'invalid_index' : 'batch_${status}_needs_review');
+            _queue.remove(batch[i]);
+          }
+        }
+        await _save();
+        batch = valid.isEmpty ? _queue.take(maxBatch).toList() : valid;
+        continue;
+      }
+      _timer?.cancel();
+      if (status == 429) {
+        _defer(_retryDelay(response));
+        try {
+          await (await SharedPreferences.getInstance())
+              .setInt(_retryKey, _retryAfter!.millisecondsSinceEpoch);
+        } catch (_) {}
+      } else if ((status == null || status >= 500) &&
+          _failures < retryDelays.length) {
+        _defer(retryDelays[_failures++]);
+      } else {
+        _paused = true;
+      }
+      break;
+    }
+  }
+
+  static Duration _retryDelay(Response<dynamic>? response) {
+    final delay = retryAfter(response);
+    return delay != null && delay > Duration.zero ? delay : retryDelays.last;
+  }
+
+  void _defer(Duration delay) {
+    _retryAfter = DateTime.now().add(delay);
+    _schedule(delay);
   }
 
   @visibleForTesting
   void resetForTest() {
     _queue.clear();
     _loaded = true;
-    _flushing = false;
+    _paused = false;
+    _retryAfter = null;
+    _rejected.clear();
     _failures = 0;
     _timer?.cancel();
     endpoint = defaultEndpoint;

@@ -3,7 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vaaradhi/core/ads/ad_insertion.dart';
 import 'package:vaaradhi/core/ads/ad_placement.dart';
@@ -167,7 +167,7 @@ void main() {
       expect(home,
           contains('_breakingStripAds => HomeAds.breakingStrip(_feedAds)'));
       final strip = home.substring(home.indexOf('if (_homeTopAd != null)'));
-      expect(strip.substring(0, 600),
+      expect(strip.substring(0, strip.length.clamp(0, 600)),
           contains('else if (_breakingStripAds.isNotEmpty)'));
       final homeAds = File('lib/core/ads/home_ads.dart').readAsStringSync();
       expect(homeAds,

@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:ui' as ui;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import 'home_screen.dart';
@@ -71,18 +71,7 @@ class _SplashScreenState extends State<SplashScreen>
       return;
     }
 
-    // Fire non-critical background bootstrap tasks asynchronously without stalling cold boot
-    if (!state.isLoggedIn) {
-      unawaited(
-        ApiService.instance
-            .registerGuestDevice(
-              deviceId: state.deviceId,
-              fcmToken: state.fcmToken,
-              installationSecret: state.installationSecret,
-            )
-            .catchError((_) => null),
-      );
-    } else {
+    if (state.isLoggedIn) {
       unawaited(state.refreshRolesFromServer().catchError((_) => null));
     }
 

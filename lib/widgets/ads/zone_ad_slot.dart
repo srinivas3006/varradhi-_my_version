@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../core/ads/zone_ads.dart';
 import '../../models/ad_banner.dart';
@@ -35,6 +35,8 @@ class _ZoneAdSlotState extends State<ZoneAdSlot> {
   AdBanner? _ad;
   int _generation = 0;
   String? _targeting;
+  Object? _owner;
+  final _fallbackOwner = Object();
 
   @override
   void initState() {
@@ -42,6 +44,15 @@ class _ZoneAdSlotState extends State<ZoneAdSlot> {
     if (AdRepository.managedDeliveryEnabled) {
       AppState.instance.addListener(_targetingChanged);
     }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final owner = ModalRoute.of(context) ?? _fallbackOwner;
+    if (identical(_owner, owner)) return;
+    _owner = owner;
+    _ad = null;
     _load();
   }
 
@@ -49,11 +60,15 @@ class _ZoneAdSlotState extends State<ZoneAdSlot> {
     final request = ++_generation;
     _targeting = AdRepository.targetingKey;
     final ad = AdRepository.managedDeliveryEnabled
-        ? await AdRepository.instance.decide(
+        ? (await AdRepository.instance.decideOpportunity(
+            owner: _owner!,
+            opportunity:
+                widget.exposureKey ?? widget.key ?? widget.placementZone,
             placementZone: widget.placementZone,
             language: widget.language,
             category: widget.category,
-          )
+          ))
+            .ad
         : AdManager.instance.selectAd(await ZoneAds.load(widget.placementZone));
     if (mounted && request == _generation && ad != null) {
       setState(() => _ad = ad);
@@ -61,7 +76,7 @@ class _ZoneAdSlotState extends State<ZoneAdSlot> {
   }
 
   void _targetingChanged() {
-    if (_targeting == AdRepository.targetingKey) return;
+    if (_owner == null || _targeting == AdRepository.targetingKey) return;
     if (_ad != null) setState(() => _ad = null);
     _load();
   }
@@ -89,7 +104,9 @@ class _ZoneAdSlotState extends State<ZoneAdSlot> {
   @override
   Widget build(BuildContext context) {
     final ad = _ad;
-    if (ad == null) return const SizedBox.shrink();
+    if (ad == null || !AdManager.instance.canDisplay(ad)) {
+      return const SizedBox.shrink();
+    }
     return Padding(
       padding: widget.padding,
       child: UnifiedAdWidget(

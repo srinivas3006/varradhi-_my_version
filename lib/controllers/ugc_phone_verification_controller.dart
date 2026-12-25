@@ -3,7 +3,6 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 import '../core/errors/ugc_error.dart';
 import '../core/utils/indian_mobile.dart';
-import '../core/utils/log_safe.dart';
 import '../services/api_service.dart';
 import '../services/firebase_phone_auth_gateway.dart';
 import '../state/app_state.dart';
@@ -108,7 +107,10 @@ class UgcPhoneVerificationController extends ChangeNotifier {
   bool _signingIn = false;
   bool _disposed = false;
 
-  bool get isBusy => busy != UgcVerifyBusy.none;
+  bool _sending = false;
+  bool _serverLimited = false;
+  bool get isBusy => _sending || busy != UgcVerifyBusy.none;
+  bool get canVerify => !isBusy && !_serverLimited;
   bool get canResend => !isBusy && resendSecondsLeft == 0;
 
   static String _t(String te, String en) =>
@@ -176,7 +178,7 @@ class UgcPhoneVerificationController extends ChangeNotifier {
       return true;
     } catch (e) {
       // Rejected / expired / offline: fall back to a normal OTP.
-      debugPrint('[UgcVerify] existing session check: ${LogSafe.scrub(e)}');
+      debugPrint('[UgcVerify] existing session check');
       signOutAfter = true;
       return false;
     } finally {
@@ -190,7 +192,18 @@ class UgcPhoneVerificationController extends ChangeNotifier {
 
   /// Sends the OTP to [mobile] via the active mode.
   Future<void> sendCode() async {
-    if (isBusy) return;
+    if (!canResend || _disposed) return;
+    _sending = true;
+    _notify();
+    try {
+      await _sendOnce();
+    } finally {
+      _sending = false;
+      _notify();
+    }
+  }
+
+  Future<void> _sendOnce() async {
     // Ask the backend first: an account already verified needs no OTP.
     if (!_existingChecked && await checkExistingVerification()) return;
     final normalized = IndianMobile.normalize(mobile);
@@ -205,6 +218,9 @@ class UgcPhoneVerificationController extends ChangeNotifier {
     _clearError();
     canUseFallback = false;
     busy = UgcVerifyBusy.sendingCode;
+    // The gateway now owns the busy state. A configuration failure can
+    // synchronously switch to SMS before verifyPhoneNumber returns.
+    _sending = false;
     _notify();
 
     if (mode == UgcVerifyMode.firebase && !await _gateway.ensureAvailable()) {
@@ -233,7 +249,7 @@ class UgcPhoneVerificationController extends ChangeNotifier {
 
   /// Back to the number field (e.g. "Change number").
   void editNumber() {
-    if (isBusy) return;
+    if (isBusy || _serverLimited) return;
     _resendTimer?.cancel();
     resendSecondsLeft = 0;
     _verificationId = null;
@@ -246,7 +262,7 @@ class UgcPhoneVerificationController extends ChangeNotifier {
 
   /// Switches to the backend SMS OTP flow after a Firebase failure.
   Future<void> useFallback() async {
-    if (isBusy) return;
+    if (isBusy || _serverLimited) return;
     mode = UgcVerifyMode.backendSms;
     canUseFallback = false;
     _verificationId = null;
@@ -258,8 +274,8 @@ class UgcPhoneVerificationController extends ChangeNotifier {
   }
 
   Future<void> _sendFirebaseOtp() async {
-    _gateway.setLanguageCode(
-        AppState.instance.language == 'Telugu' ? 'te' : 'en');
+    _gateway
+        .setLanguageCode(AppState.instance.language == 'Telugu' ? 'te' : 'en');
     try {
       await _gateway.verifyPhoneNumber(
         phoneNumber: IndianMobile.toE164(mobile),
@@ -290,7 +306,7 @@ class UgcPhoneVerificationController extends ChangeNotifier {
       busy = UgcVerifyBusy.none;
       _handleFirebaseError(e);
     } catch (e) {
-      debugPrint('[UgcVerify] verifyPhoneNumber threw: ${LogSafe.scrub(e)}');
+      debugPrint('[UgcVerify] verifyPhoneNumber threw');
       busy = UgcVerifyBusy.none;
       canUseFallback = true;
       _setError(
@@ -324,7 +340,7 @@ class UgcPhoneVerificationController extends ChangeNotifier {
   // --- Code step ----------------------------------------------------------
 
   Future<void> submitCode(String code) async {
-    if (isBusy) return;
+    if (!canVerify) return;
     final otp = code.trim();
     if (!RegExp(r'^\d{6}$').hasMatch(otp)) {
       _setError(
@@ -382,7 +398,7 @@ class UgcPhoneVerificationController extends ChangeNotifier {
       busy = UgcVerifyBusy.none;
       _handleFirebaseError(e);
     } catch (e) {
-      debugPrint('[UgcVerify] sign-in failed: ${LogSafe.scrub(e)}');
+      debugPrint('[UgcVerify] sign-in failed');
       busy = UgcVerifyBusy.none;
       _setError(
           UgcErrorKind.unknown,
@@ -439,8 +455,8 @@ class UgcPhoneVerificationController extends ChangeNotifier {
         }
         // Firebase user is still signed in: keep the OTP screen and let the
         // reporter retry the bridge call.
-        throw UgcApiError(UgcErrorKind.server,
-            'Backend did not confirm the verification.');
+        throw UgcApiError(
+            UgcErrorKind.server, 'Backend did not confirm the verification.');
       }
       // Backend's mobile wins: it is what UGC submit will be checked against.
       await _complete(backendMobile);
@@ -486,7 +502,7 @@ class UgcPhoneVerificationController extends ChangeNotifier {
   // --- Error handling ------------------------------------------------------
 
   void _handleFirebaseError(FirebaseAuthException e) {
-    debugPrint('[UgcVerify] Firebase error ${e.code}: ${LogSafe.scrub(e.message)}');
+    debugPrint('[UgcVerify] Firebase error ${e.code}');
     switch (e.code) {
       case 'invalid-phone-number':
         _restart(
@@ -550,7 +566,8 @@ class UgcPhoneVerificationController extends ChangeNotifier {
         // The code goes to the log for support (CONFIGURATION_NOT_FOUND =
         // Authentication never set up, BILLING_NOT_ENABLED = no Blaze plan,
         // app-not-authorized = missing SHA) — never to the reader's screen.
-        debugPrint('[UgcVerify] Firebase send failed: ${firebaseErrorDetail(e)}');
+        debugPrint(
+            '[UgcVerify] Firebase send failed: ${firebaseErrorDetail(e)}');
         if (mode == UgcVerifyMode.firebase && isFirebaseSetupError(e)) {
           // A project/console problem: no retry on this phone will help.
           // Send the OTP by backend SMS straight away instead of asking the
@@ -611,7 +628,19 @@ class UgcPhoneVerificationController extends ChangeNotifier {
   }
 
   void _handleBackendError(UgcApiError e, {bool afterFirebaseSignIn = false}) {
-    debugPrint('[UgcVerify] backend error ${e.kind}: ${LogSafe.scrub(e.message)}');
+    debugPrint('[UgcVerify] backend error ${e.kind}');
+    if (e.kind == UgcErrorKind.rateLimited ||
+        e.kind == UgcErrorKind.otpUnavailable) {
+      final delay = e.cooldown ?? const Duration(seconds: 60);
+      _serverLimited = true;
+      _startResendTimer(delay);
+      _setError(
+          e.kind,
+          e.kind == UgcErrorKind.rateLimited
+              ? 'Please wait before requesting another OTP.'
+              : 'OTP service is temporarily unavailable. Please try again later.');
+      return;
+    }
     switch (e.kind) {
       case UgcErrorKind.invalidFirebaseToken:
         unawaited(_gateway.signOut());
@@ -650,6 +679,8 @@ class UgcPhoneVerificationController extends ChangeNotifier {
             _t('మీ ఖాతా ఇప్పటికే మరో మొబైల్ నంబర్‌తో ధృవీకరించబడింది. దయచేసి ఆ నంబర్‌నే ఉపయోగించండి.',
                 'Your account is already verified with a different mobile number. Please use that number.'));
         return;
+      case UgcErrorKind.usedOtp:
+      case UgcErrorKind.expiredOtp:
       case UgcErrorKind.invalidOtp:
         // SMS fallback: the backend's exact text distinguishes invalid,
         // expired, already used, attempts exceeded, cooldown ("Please wait
@@ -703,9 +734,11 @@ class UgcPhoneVerificationController extends ChangeNotifier {
 
   // --- Plumbing -----------------------------------------------------------
 
-  void _startResendTimer() {
+  void _startResendTimer([Duration? delay]) {
     _resendTimer?.cancel();
-    resendSecondsLeft = resendCooldown.inSeconds;
+    resendSecondsLeft = delay == null
+        ? resendCooldown.inSeconds
+        : delay.inSeconds.clamp(1, 2147483647);
     if (resendSecondsLeft <= 0) return;
     _resendTimer = Timer.periodic(const Duration(seconds: 1), (t) {
       if (_disposed) {
@@ -713,7 +746,10 @@ class UgcPhoneVerificationController extends ChangeNotifier {
         return;
       }
       resendSecondsLeft = resendSecondsLeft > 0 ? resendSecondsLeft - 1 : 0;
-      if (resendSecondsLeft == 0) t.cancel();
+      if (resendSecondsLeft == 0) {
+        _serverLimited = false;
+        t.cancel();
+      }
       _notify();
     });
   }

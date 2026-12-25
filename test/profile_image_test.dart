@@ -38,6 +38,9 @@ void main() {
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    state
+      ..isLoggedIn = true
+      ..authToken = 'profile-access';
     state.profileImageUrl = null;
     state.profileImagePath = null;
     state.userName = 'Old Name';

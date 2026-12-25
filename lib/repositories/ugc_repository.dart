@@ -5,6 +5,7 @@ import '../core/network/api_response.dart';
 import '../core/network/dio_client.dart';
 import '../core/utils/log_safe.dart';
 import '../models/news_article.dart';
+import '../models/reporter_post.dart';
 import '../models/unified_feed_item.dart';
 import '../services/api_service.dart';
 
@@ -58,7 +59,8 @@ class UgcRepository {
     } on AppException {
       rethrow;
     } catch (e) {
-      debugPrint('[UgcRepository] Error fetching UGC feed: ${LogSafe.scrub(e)}');
+      debugPrint(
+          '[UgcRepository] Error fetching UGC feed: ${LogSafe.scrub(e)}');
       throw ApiException('UGC డేటాను లోడ్ చేయడం విఫలమైంది.');
     }
   }
@@ -79,34 +81,64 @@ class UgcRepository {
     } on AppException {
       rethrow;
     } catch (e) {
-      debugPrint('[UgcRepository] Error submitting UGC post: ${LogSafe.scrub(e)}');
+      debugPrint(
+          '[UgcRepository] Error submitting UGC post: ${LogSafe.scrub(e)}');
       throw ApiException(
           'వార్తను సమర్పించడం విఫలమైంది. దయచేసి మళ్ళీ ప్రయత్నించండి.');
     }
   }
 
-  /// After a submit whose outcome is unknown (timeout, dropped connection),
-  /// finds the submission it may have created: same title, created since
-  /// [since]. Returns its id, or null if none. Throws when My Submissions
-  /// cannot be read — the caller must not re-POST blindly then.
-  ///
-  /// POST /submit/ is not idempotent (handover §8), so this check comes
-  /// before any second attempt.
+  /// A recent listing can identify a candidate for the reporter to review.
+  /// An empty listing cannot establish that an interrupted POST was rejected.
   Future<String?> findRecentSubmission({
     required String title,
     required DateTime since,
+    required PostType type,
   }) async {
-    final page = await ApiService.instance
-        .getReporterSubmissionsPage(status: 'pending', pageSize: 10);
-    final wanted = title.trim();
-    for (final post in page.posts) {
-      if (post.id.isNotEmpty &&
-          post.caption.trim() == wanted &&
-          !post.submittedAt.isBefore(since)) {
-        return post.id;
+    final matches = <String>{};
+    final cursors = <String>{};
+    String? cursor;
+    for (var pageIndex = 0; pageIndex < 5; pageIndex++) {
+      final page = await ApiService.instance.getReporterSubmissionsPage(
+          cursor: cursor, pageSize: 20, requireSubmissionTimestamp: true);
+      for (final post in page.posts) {
+        if (post.id.isNotEmpty &&
+            post.caption.trim() == title.trim() &&
+            post.type == type &&
+            !post.submittedAt.isBefore(since)) {
+          matches.add(post.id);
+        }
       }
+      if (matches.length > 1) return null;
+      cursor = page.nextCursor;
+      if (cursor == null ||
+          (page.posts.isNotEmpty &&
+              page.posts.every((post) => post.submittedAt.isBefore(since)))) {
+        return matches.singleOrNull;
+      }
+      if (!cursors.add(cursor)) return null;
     }
     return null;
+  }
+
+  Future<SubmissionStatus> getSubmissionStatus(String submissionId) =>
+      ApiService.instance.getSubmissionStatus(submissionId);
+
+  final _activeUploads = <String>{};
+
+  Future<Map<String, dynamic>> _uploadOnce(String submissionId,
+      Future<Map<String, dynamic>> Function() upload) async {
+    if (!_activeUploads.add(submissionId)) {
+      throw DioException(
+        requestOptions: RequestOptions(path: '/api/v1/ugc/upload-media/'),
+        type: DioExceptionType.cancel,
+      );
+    }
+    try {
+      return await upload();
+    } finally {
+      _activeUploads.remove(submissionId);
+    }
   }
 
   /// Uploads a single media file associated with a submission.
@@ -119,14 +151,16 @@ class UgcRepository {
     CancelToken? cancelToken,
   }) async {
     try {
-      return await ApiService.instance.uploadMedia(
-        submissionId: submissionId,
-        mobile: mobile,
-        mediaType: mediaType,
-        filePath: filePath,
-        onSendProgress: onSendProgress,
-        cancelToken: cancelToken,
-      );
+      return await _uploadOnce(
+          submissionId,
+          () => ApiService.instance.uploadMedia(
+                submissionId: submissionId,
+                mobile: mobile,
+                mediaType: mediaType,
+                filePath: filePath,
+                onSendProgress: onSendProgress,
+                cancelToken: cancelToken,
+              ));
     } on DioException {
       rethrow;
     } on AppException {
@@ -148,20 +182,23 @@ class UgcRepository {
     CancelToken? cancelToken,
   }) async {
     try {
-      return await ApiService.instance.uploadMediaBatch(
-        submissionId: submissionId,
-        mobile: mobile,
-        filePaths: filePaths,
-        mediaTypes: mediaTypes,
-        onSendProgress: onSendProgress,
-        cancelToken: cancelToken,
-      );
+      return await _uploadOnce(
+          submissionId,
+          () => ApiService.instance.uploadMediaBatch(
+                submissionId: submissionId,
+                mobile: mobile,
+                filePaths: filePaths,
+                mediaTypes: mediaTypes,
+                onSendProgress: onSendProgress,
+                cancelToken: cancelToken,
+              ));
     } on DioException {
       rethrow;
     } on AppException {
       rethrow;
     } catch (e) {
-      debugPrint('[UgcRepository] Error uploading media batch: ${LogSafe.scrub(e)}');
+      debugPrint(
+          '[UgcRepository] Error uploading media batch: ${LogSafe.scrub(e)}');
       throw ApiException(
           'మీడియా ఫైళ్లను అప్‌లోడ్ చేయడం విఫలమైంది. దయచేసి మళ్ళీ ప్రయత్నించండి.');
     }

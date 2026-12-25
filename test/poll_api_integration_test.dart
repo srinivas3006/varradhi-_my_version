@@ -3,8 +3,9 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:google_fonts/google_fonts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vaaradhi/core/network/dio_client.dart';
 import 'package:vaaradhi/models/location_model.dart';
@@ -82,6 +83,10 @@ class _Adapter implements HttpClientAdapter {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(() async {
+    // Load the poll headline before attaching text renderers to the test tree.
+    await GoogleFonts.pendingFonts([GoogleFonts.ramabhadra()]);
+  });
   final client = ApiClient.instance.dio;
   final app = AppState.instance;
   final api = ApiService.instance;
@@ -223,6 +228,112 @@ void main() {
     expect(request.headers['Authorization'], 'Bearer fixture-access');
     expect(request.headers['X-Installation-Secret'], isNull);
     expect(request.data, {'option_id': _first});
+  });
+
+  test('guest list and vote preserve the captured installation secret',
+      () async {
+    final adapter = install((request) => request.method == 'GET'
+        ? _response([_poll('guest-poll')])
+        : _response({..._poll('guest-poll', voted: _first)}));
+    await api.getPolls();
+    await api.submitPollVote('guest-poll', optionId: _first);
+    expect(adapter.requests, hasLength(2));
+    for (final request in adapter.requests) {
+      expect(request.headers['X-Device-ID'], 'fixture-device');
+      expect(request.headers['X-Installation-Secret'], 'fixture-secret');
+      expect(request.headers['Authorization'], isNull);
+    }
+  });
+
+  test('poll pagination rejects targeting, credentials and oversized pages',
+      () async {
+    for (final query in [
+      'page=2&district_id=other',
+      'page=2&region_id=other',
+      'page=2&installation_secret=invalid',
+      'page=2&page_size=101',
+      'page=2&page_size=20&page_size=101',
+    ]) {
+      final adapter = install((_) => _response([
+            _poll('open'),
+            {..._poll('expired'), 'is_expired': true},
+            {..._poll('inactive'), 'is_active': false},
+          ], meta: {
+            'next': '/api/v1/polls/?$query'
+          }));
+      expect((await api.getPolls()).map((p) => p.id), ['open']);
+      expect(adapter.requests, hasLength(1));
+    }
+  });
+
+  test('signed-in detail keeps validated access during account hydration',
+      () async {
+    app
+      ..isLoggedIn = true
+      ..sessionId = 'fixture-session'
+      ..authToken = 'fixture-access';
+    final adapter = install((_) => _response(_poll('hydrating')));
+    await api.fetchPollDetail('hydrating');
+    final headers = adapter.requests.single.headers;
+    expect(headers['Authorization'], 'Bearer fixture-access');
+    expect(headers['X-Session-ID'], 'fixture-session');
+    expect(headers['X-Installation-Secret'], isNull);
+    app.authToken = null;
+    await expectLater(
+        api.fetchPollDetail('hydrating'), throwsA(isA<PollFailure>()));
+    expect(adapter.requests, hasLength(1));
+  });
+
+  test(
+      'guest without credentials receives only server-selected polls then empty',
+      () async {
+    app
+      ..installationSecret = null
+      ..authToken = 'stale-account-token';
+    var empty = false;
+    final adapter = install((_) => _response(empty ? [] : [_poll('global')]));
+    expect((await api.getPolls()).single.id, 'global');
+    empty = true;
+    expect(await api.getPolls(), isEmpty);
+    for (final request in adapter.requests) {
+      expect(request.headers['Authorization'], isNull);
+      expect(request.headers['X-Installation-Secret'], isNull);
+      expect(request.headers['X-Device-ID'], 'fixture-device');
+      expect(request.uri.queryParameters, {'page_size': '20'});
+    }
+  });
+
+  test('double submission waits for one server-confirmed vote', () async {
+    final response = Completer<ResponseBody>();
+    final adapter = install((_) => response.future);
+    final pending = api.submitPollVote('double', optionId: _first);
+    await expectLater(api.submitPollVote('double', optionId: _second),
+        throwsA(isA<PollFailure>()));
+    response.complete(_response(_poll('double', voted: _first)));
+    expect((await pending).selectedOptionId, _first);
+    expect(adapter.requests.single.data, {'option_id': _first});
+  });
+
+  test('account switch discards an in-flight response after dispatch',
+      () async {
+    final arrived = Completer<void>();
+    final answer = Completer<ResponseBody>();
+    final adapter = install((request) {
+      arrived.complete();
+      return answer.future;
+    });
+    final pending = api.fetchPollDetail('account-poll');
+    await arrived.future;
+    app
+      ..isLoggedIn = true
+      ..userId = 'alice'
+      ..authToken = 'new-account-token';
+    answer.complete(_response(_poll('account-poll')));
+    await expectLater(pending, throwsA(isA<PollFailure>()));
+    expect(adapter.requests, hasLength(1));
+    expect(adapter.requests.single.headers['X-Installation-Secret'],
+        'fixture-secret');
+    expect(adapter.requests.single.headers['Authorization'], isNull);
   });
 
   test('uncertain vote requires detail before the same reader can resubmit',

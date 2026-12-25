@@ -18,13 +18,14 @@ class UgcDraftRepository {
   }
 
   /// Saves or updates the active draft in local storage.
-  Future<void> saveDraft(UgcDraft draft) async {
+  Future<bool> saveDraft(UgcDraft draft) async {
     try {
       final prefs = await _getPrefs();
       final jsonStr = jsonEncode(draft.toJson());
-      await prefs.setString(_draftKey, jsonStr);
-    } catch (e) {
-      debugPrint('[UgcDraftRepository] Failed to save draft: $e');
+      return await prefs.setString(_draftKey, jsonStr);
+    } catch (_) {
+      debugPrint('[UgcDraftRepository] Failed to save draft');
+      return false;
     }
   }
 
@@ -37,8 +38,8 @@ class UgcDraftRepository {
 
       final Map<String, dynamic> data = jsonDecode(jsonStr);
       return UgcDraft.fromJson(data);
-    } catch (e) {
-      debugPrint('[UgcDraftRepository] Failed to load draft: $e');
+    } catch (_) {
+      debugPrint('[UgcDraftRepository] Failed to load draft');
       return null;
     }
   }

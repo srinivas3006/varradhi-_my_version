@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:intl/intl.dart';
 
 import '../core/errors/ugc_error.dart';
@@ -163,7 +163,19 @@ class _SubmissionStatusScreenState extends State<SubmissionStatusScreen>
 
   /// `upload_failed_retry_media`: re-upload to the same submission. Needs
   /// the verified UGC mobile, like every upload call.
+  bool _preparingRetry = false;
+
   Future<void> _retryMedia() async {
+    if (_preparingRetry) return;
+    _preparingRetry = true;
+    try {
+      await _prepareMediaRetry();
+    } finally {
+      _preparingRetry = false;
+    }
+  }
+
+  Future<void> _prepareMediaRetry() async {
     final status = _status;
     if (status == null || !status.canUploadMedia || _uploading) return;
 
@@ -177,6 +189,10 @@ class _SubmissionStatusScreenState extends State<SubmissionStatusScreen>
       if (mobile == null || !mounted) return;
     }
 
+    final app = AppState.instance;
+    final scope = (app.isLoggedIn, app.sessionId, app.deviceId);
+    bool sameSession() =>
+        scope == (app.isLoggedIn, app.sessionId, app.deviceId);
     final isVideo = status.contentType == 'VIDEO';
     final picker = MediaPickerHelper();
     final paths = <String>[];
@@ -206,6 +222,14 @@ class _SubmissionStatusScreenState extends State<SubmissionStatusScreen>
       _progress = 0;
     });
     try {
+      final current =
+          await UgcRepository.instance.getSubmissionStatus(widget.submissionId);
+      if (!mounted ||
+          !sameSession() ||
+          current.id != widget.submissionId ||
+          !current.canUploadMedia) {
+        return;
+      }
       await UgcRepository.instance.uploadMediaBatch(
         submissionId: widget.submissionId,
         mobile: AppState.instance.ugcVerifiedMobile,
@@ -226,6 +250,7 @@ class _SubmissionStatusScreenState extends State<SubmissionStatusScreen>
         await AppState.instance.clearUgcVerification();
       }
       _toast(err.message);
+      if (mounted) await _load();
     } finally {
       if (mounted) setState(() => _uploading = false);
     }

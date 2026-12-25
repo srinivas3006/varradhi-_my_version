@@ -1,11 +1,9 @@
 import 'dart:async';
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart' hide Category;
-import 'package:flutter/widgets.dart' show BuildContext;
+import 'package:material_ui/material_ui.dart';
 import '../core/errors/app_exception.dart';
 import '../core/errors/ugc_error.dart';
 import '../core/utils/media_picker_helper.dart';
-import '../core/utils/log_safe.dart';
 import '../core/utils/media_validator.dart';
 import '../models/category.dart';
 import '../models/reporter_post.dart';
@@ -67,6 +65,20 @@ class UgcController extends ChangeNotifier {
   /// Set when POST /submit/ got no response, so it may or may not exist on
   /// the server. Cleared once My Submissions has been checked.
   DateTime? _unconfirmedSubmitAt;
+  bool _mediaAttemptPending = false;
+  bool _disposed = false;
+  static bool _submissionInProgress = false;
+  bool _ownsSubmission = false;
+
+  bool get hasUnconfirmedSubmission => _unconfirmedSubmitAt != null;
+  bool get hasRecoverableSubmission =>
+      hasUnconfirmedSubmission || (_submissionId?.isNotEmpty ?? false);
+
+  @override
+  void notifyListeners() {
+    if (!_disposed) super.notifyListeners();
+  }
+
   CancelToken? _cancelToken;
 
   // Draft recovery flag
@@ -274,13 +286,15 @@ class UgcController extends ChangeNotifier {
   /// on the reporter's tap is it dropped, so the next submit creates a new
   /// one — never silently.
   void startNewSubmission() {
+    if (hasUnconfirmedSubmission || _ownsSubmission) return;
+    _mediaAttemptPending = false;
     _submissionId = null;
     _unconfirmedSubmitAt = null;
     _errorKind = null;
     _errorMessage = null;
     _status = UgcUploadStatus.idle;
     notifyListeners();
-    _autoSaveDraft();
+    unawaited(_saveRecoveryDraft());
   }
 
   void setTitle(String newTitle) {
@@ -432,6 +446,8 @@ class UgcController extends ChangeNotifier {
     _type =
         draft.type.toUpperCase() == 'VIDEO' ? PostType.video : PostType.image;
     _submissionId = draft.submissionId;
+    _unconfirmedSubmitAt = draft.unconfirmedSubmitAt;
+    _mediaAttemptPending = draft.mediaAttemptPending;
 
     // Validate local files
     final missing = await draft.findMissingFiles();
@@ -459,6 +475,20 @@ class UgcController extends ChangeNotifier {
   /// Completely resets the form and controller state after an upload completes
   /// or when starting fresh, ensuring the screen never holds stale news items.
   Future<void> reset() async {
+    if (hasUnconfirmedSubmission ||
+        isSubmittingOrUploading ||
+        (_submissionInProgress && !_ownsSubmission)) {
+      return;
+    }
+    final existing = await _draftRepository.loadDraft();
+    if (_submissionInProgress && !_ownsSubmission) return;
+    if (existing?.needsRecovery == true &&
+        (!_ownsDraft(existing!) ||
+            existing.submissionId != _submissionId ||
+            existing.unconfirmedSubmitAt != _unconfirmedSubmitAt)) {
+      return;
+    }
+    _mediaAttemptPending = false;
     _title = '';
     _description = '';
     _selectedImagePaths.clear();
@@ -489,50 +519,61 @@ class UgcController extends ChangeNotifier {
   }
 
   void _autoSaveDraft() {
-    // Ordinary drafts are not kept: the post screen always opens clean.
-    // The one exception is an unfinished upload — the backend has already
-    // created the submission (submission_id) but the media did not finish.
-    // That must survive an app restart, or the retry would create a
-    // duplicate submission (backend handover: keep submission_id, never
-    // recreate).
-    final id = _submissionId;
-    if (id == null || id.isEmpty) return;
-    _draftRepository.saveDraft(UgcDraft(
-      title: _title,
-      description: _description,
-      category: _category,
-      type: _type == PostType.image ? 'IMAGE' : 'VIDEO',
-      filePaths:
-          _type == PostType.image ? _selectedImagePaths : _selectedVideoPaths,
-      submissionId: id,
-      uploadStatus: _status,
-      locationLat: AppState.instance.latitude?.toString(),
-      locationLon: AppState.instance.longitude?.toString(),
-      village: village,
-      subdistrict: subdistrict,
-      district: district,
-      stateName: stateName,
-      locationEdited: _locationEdited,
-      mobile: AppState.instance.ugcVerifiedMobile,
-    ));
+    if (_submissionId == null || _ownsSubmission) return;
+    unawaited(_saveRecoveryDraft());
   }
 
-  /// On opening the post screen: brings back an unfinished upload (one with
-  /// a backend submission_id) so the retry continues that submission. Any
-  /// other leftover draft is dropped — the screen opens clean.
+  Future<bool> _saveRecoveryDraft() => _draftRepository.saveDraft(UgcDraft(
+        title: _title,
+        description: _description,
+        category: _category,
+        type: _type == PostType.image ? 'IMAGE' : 'VIDEO',
+        filePaths: List.of(_type == PostType.image
+            ? _selectedImagePaths
+            : _selectedVideoPaths),
+        submissionId: _submissionId,
+        unconfirmedSubmitAt: _unconfirmedSubmitAt,
+        mediaAttemptPending: _mediaAttemptPending,
+        ownerId: AppState.instance.userId,
+        uploadStatus: _status,
+        locationLat: AppState.instance.latitude?.toString(),
+        locationLon: AppState.instance.longitude?.toString(),
+        village: village,
+        subdistrict: subdistrict,
+        district: district,
+        stateName: stateName,
+        locationEdited: _locationEdited,
+        mobile: AppState.instance.ugcVerifiedMobile,
+      ));
+
+  bool _ownsDraft(UgcDraft draft) {
+    final app = AppState.instance;
+    if (draft.ownerId != null && app.userId != null) {
+      return draft.ownerId == app.userId;
+    }
+    return (draft.mobile?.isEmpty ?? true) ||
+        (app.ugcVerifiedMobile.isNotEmpty &&
+            draft.mobile == app.ugcVerifiedMobile);
+  }
+
   Future<bool> resumeUnfinishedUpload() async {
     final draft = await _draftRepository.loadDraft();
-    final id = draft?.submissionId;
-    if (draft == null || id == null || id.isEmpty) {
-      if (draft != null) await _draftRepository.clearDraft();
+    if (_disposed || draft == null || !_ownsDraft(draft)) return false;
+    if (!draft.needsRecovery) {
+      await _draftRepository.clearDraft();
       return false;
     }
     _pendingDraft = draft;
     await restorePendingDraft();
     _status = UgcUploadStatus.failed;
+    if (hasUnconfirmedSubmission) _errorMessage = _unconfirmedMessage;
     notifyListeners();
     return true;
   }
+
+  static String get _unconfirmedMessage => _t(
+      'మునుపటి సమర్పణను ఇంకా నిర్ధారించలేకపోయాము. మీ డ్రాఫ్ట్ భద్రంగా ఉంది.',
+      'The previous submission could not be confirmed. Your draft is saved.');
 
   // --- Location Requirement ---
 
@@ -567,8 +608,25 @@ class UgcController extends ChangeNotifier {
 
   /// Primary action called when the user taps Submit or Retry.
   Future<bool> submitNews(BuildContext context) async {
-    if (isSubmittingOrUploading) return false;
+    if (isSubmittingOrUploading || _submissionInProgress || _disposed) {
+      return false;
+    }
+    _submissionInProgress = true;
+    _ownsSubmission = true;
+    try {
+      return await _submitNews(context);
+    } finally {
+      _ownsSubmission = false;
+      _submissionInProgress = false;
+    }
+  }
+
+  Future<bool> _submitNews(BuildContext context) async {
     _errorKind = null;
+    final app = AppState.instance;
+    final session = (app.isLoggedIn, app.sessionId, app.deviceId);
+    bool sameSession() =>
+        session == (app.isLoggedIn, app.sessionId, app.deviceId);
 
     // 0. Backend-imposed restrictions: don't hammer the server.
     if (AppState.instance.isUgcUploaderBlocked) {
@@ -662,32 +720,62 @@ class UgcController extends ChangeNotifier {
     // IMAGE|VIDEO|SHORT_VIDEO); lowercase fails serializer validation.
     final mediaType = _type == PostType.image ? 'IMAGE' : 'VIDEO';
 
-    // 4-pre. The last submit timed out, so it may have been created. Never
-    // re-POST blindly (it is not idempotent): look for it in My Submissions
-    // first and continue with that id if it is there.
-    final unconfirmedAt = _unconfirmedSubmitAt;
-    if ((_submissionId == null || _submissionId!.isEmpty) &&
-        unconfirmedAt != null) {
+    if (_disposed || !context.mounted || !sameSession()) return false;
+    final saved = await _draftRepository.loadDraft();
+    if (!context.mounted || _disposed || !sameSession()) return false;
+    if (saved?.needsRecovery == true &&
+        (!_ownsDraft(saved!) ||
+            (saved.submissionId != _submissionId ||
+                saved.unconfirmedSubmitAt != _unconfirmedSubmitAt))) {
+      return _recoveryRequired();
+    }
+
+    if (_unconfirmedSubmitAt != null) {
       _status = UgcUploadStatus.submitting;
       notifyListeners();
       try {
         final existing = await _ugcRepository.findRecentSubmission(
-          title: _title,
-          since: unconfirmedAt.subtract(const Duration(minutes: 2)),
+          title: saved?.title ?? _title,
+          type: saved == null
+              ? _type
+              : (saved.type == 'VIDEO' ? PostType.video : PostType.image),
+          since: _unconfirmedSubmitAt!,
         );
-        _unconfirmedSubmitAt = null;
-        if (existing != null) {
-          _submissionId = existing;
-          _autoSaveDraft();
+        if (existing == null || !context.mounted || !sameSession()) {
+          return _recoveryRequired();
         }
+        final status = await _ugcRepository.getSubmissionStatus(existing);
+        if (!context.mounted ||
+            !sameSession() ||
+            status.id != existing ||
+            status.title.trim() != (saved?.title ?? _title).trim()) {
+          return _recoveryRequired();
+        }
+        final useExisting = await showDialog<bool>(
+          context: context,
+          builder: (dialog) => AlertDialog(
+            title: Text(status.title),
+            content: Text(_t('మునుపటి సమర్పణగా ఈ వార్తను ఉపయోగించాలా?',
+                'Use this report from My Submissions to recover the previous attempt?')),
+            actions: [
+              TextButton(
+                  onPressed: () => Navigator.pop(dialog, false),
+                  child: Text(_t('వద్దు', 'Cancel'))),
+              TextButton(
+                  onPressed: () => Navigator.pop(dialog, true),
+                  child: Text(_t('కొనసాగించండి', 'Continue'))),
+            ],
+          ),
+        );
+        if (useExisting != true || _disposed || !sameSession()) {
+          return _recoveryRequired();
+        }
+        _submissionId = existing;
+        _unconfirmedSubmitAt = null;
+        _mediaAttemptPending = true;
+        if (!await _saveRecoveryDraft()) return _recoveryRequired();
       } catch (_) {
-        _status = UgcUploadStatus.failed;
-        _errorKind = UgcErrorKind.network;
-        _errorMessage = _t(
-            'మునుపటి సమర్పణ స్థితిని నిర్ధారించలేకపోయాము. కనెక్షన్ తనిఖీ చేసి మళ్లీ ప్రయత్నించండి.',
-            'Could not confirm the previous submit. Check your connection and try again.');
-        notifyListeners();
-        return false;
+        return _recoveryRequired();
       }
     }
 
@@ -696,7 +784,17 @@ class UgcController extends ChangeNotifier {
       _status = UgcUploadStatus.submitting;
       notifyListeners();
 
-      final attemptAt = DateTime.now();
+      final attemptAt = DateTime.now().toUtc();
+      _unconfirmedSubmitAt = attemptAt;
+      if (!await _saveRecoveryDraft()) {
+        _unconfirmedSubmitAt = null;
+        return _recoveryRequired();
+      }
+      if (_disposed || !sameSession()) {
+        _unconfirmedSubmitAt = null;
+        await _saveRecoveryDraft();
+        return _recoveryRequired();
+      }
       try {
         final submissionPayload = {
           'mobile': mobile,
@@ -720,23 +818,17 @@ class UgcController extends ChangeNotifier {
           'country': 'India',
         };
 
-        // Field names and enum values only — never the full mobile.
-        debugPrint('[UgcSubmit] content_type=$mediaType '
-            'category=${submissionPayload['category'] ?? '-'} '
-            'mobile=${LogSafe.maskMobile(mobile)} '
-            'lat/lon=${submissionPayload['location_lat'] != null}/'
-            '${submissionPayload['location_lon'] != null} '
-            'fields=${submissionPayload.keys.join(',')}');
         final response = await _ugcRepository.submitPost(submissionPayload);
-        _submissionId =
-            (response['submission_id'] ?? response['id'])?.toString();
-        _autoSaveDraft();
+        final id = (response['submission_id'] ?? response['id'])?.toString();
+        if (id == null || id.isEmpty) return _recoveryRequired();
+        if (!sameSession()) return _recoveryRequired();
+        _submissionId = id;
+        _unconfirmedSubmitAt = null;
+        if (!await _saveRecoveryDraft()) return _recoveryRequired();
       } catch (e) {
-        // No response (timeout / dropped connection): the server may still
-        // have created it. The next attempt checks before re-posting.
-        if (UgcApiError.from(e).kind == UgcErrorKind.network) {
-          _unconfirmedSubmitAt = attemptAt;
-        }
+        if (_outcomeUncertain(e) || !sameSession()) return _recoveryRequired();
+        _unconfirmedSubmitAt = null;
+        await _saveRecoveryDraft();
         return _failFromBackend(
             e,
             _t('వార్తను సమర్పించడం విఫలమైంది. దయచేసి మళ్ళీ ప్రయత్నించండి.',
@@ -744,101 +836,69 @@ class UgcController extends ChangeNotifier {
       }
     }
 
-    // If server created submission, proceed to media upload
-    if (_submissionId == null || _submissionId!.isEmpty) {
-      _status = UgcUploadStatus.failed;
-      _errorMessage =
-          'సర్వర్ నుండి రిఫరెన్స్ ఐడీ రాలేదు. దయచేసి మళ్ళీ ప్రయత్నించండి.';
-      notifyListeners();
-      return false;
+    if (_disposed || !sameSession()) return _recoveryRequired();
+    final submissionId = _submissionId!;
+    var uploadRequired = true;
+    if (_mediaAttemptPending) {
+      try {
+        final status = await _ugcRepository.getSubmissionStatus(submissionId);
+        if (_disposed || !sameSession() || status.id != submissionId) {
+          return _recoveryRequired();
+        }
+        uploadRequired = status.canUploadMedia;
+        if (!uploadRequired &&
+            status.nextAction != SubmissionStatus.waitMedia &&
+            status.nextAction != SubmissionStatus.waitReview &&
+            status.uploadStatus != 'READY' &&
+            status.uploadStatus != 'PROCESSING') {
+          return _recoveryRequired();
+        }
+      } catch (_) {
+        return _recoveryRequired();
+      }
     }
 
-    // 5. Multipart Media Upload (POST /api/v1/ugc/upload-media/) with Progress & Cancel
-    _status = UgcUploadStatus.uploading;
-    _uploadProgress = 0.0;
-    _cancelToken = CancelToken();
-    notifyListeners();
-
-    bool uploadSuccess = false;
-    int retryCount = 0;
-    const maxRetries = 2;
-
-    while (!uploadSuccess && retryCount <= maxRetries) {
+    if (uploadRequired) {
+      _status = UgcUploadStatus.uploading;
+      _uploadProgress = 0;
+      _cancelToken = CancelToken();
+      _mediaAttemptPending = true;
+      notifyListeners();
+      if (!await _saveRecoveryDraft()) return _recoveryRequired();
+      if (_disposed || !sameSession()) return _recoveryRequired();
+      final paths = List<String>.of(
+          _type == PostType.image ? _selectedImagePaths : _selectedVideoPaths);
       try {
-        if (_type == PostType.image) {
-          if (_selectedImagePaths.length == 1) {
-            await _ugcRepository.uploadMedia(
-              submissionId: _submissionId!,
-              mobile: mobile,
-              mediaType: mediaType,
-              filePath: _selectedImagePaths.first,
-              onSendProgress: _onSendProgress,
-              cancelToken: _cancelToken,
-            );
-          } else {
-            await _ugcRepository.uploadMediaBatch(
-              submissionId: _submissionId!,
-              mobile: mobile,
-              filePaths: _selectedImagePaths,
-              mediaTypes: List.filled(_selectedImagePaths.length, mediaType),
-              onSendProgress: _onSendProgress,
-              cancelToken: _cancelToken,
-            );
-          }
-        } else if (_selectedVideoPaths.length == 1) {
+        if (paths.length == 1) {
           await _ugcRepository.uploadMedia(
-            submissionId: _submissionId!,
+            submissionId: submissionId,
             mobile: mobile,
             mediaType: mediaType,
-            filePath: _selectedVideoPaths.first,
+            filePath: paths.single,
             onSendProgress: _onSendProgress,
             cancelToken: _cancelToken,
           );
         } else {
           await _ugcRepository.uploadMediaBatch(
-            submissionId: _submissionId!,
+            submissionId: submissionId,
             mobile: mobile,
-            filePaths: _selectedVideoPaths,
-            mediaTypes: List.filled(_selectedVideoPaths.length, mediaType),
+            filePaths: paths,
+            mediaTypes: List.filled(paths.length, mediaType),
             onSendProgress: _onSendProgress,
             cancelToken: _cancelToken,
           );
         }
-        uploadSuccess = true;
-      } catch (e) {
-        if ((e is DioException && CancelToken.isCancel(e)) ||
-            (_cancelToken?.isCancelled ?? false)) {
-          _status = UgcUploadStatus.cancelled;
-          _errorMessage = 'అప్‌లోడ్ రద్దు చేయబడింది.';
-          notifyListeners();
-          return false;
+      } catch (error) {
+        if (!sameSession()) return _recoveryRequired();
+        if (!_outcomeUncertain(error)) {
+          _mediaAttemptPending = false;
+          await _saveRecoveryDraft();
         }
-
-        final error = UgcApiError.from(e);
-        final status = error.statusCode;
-        // Do NOT retry 4xx client errors (validation, verification,
-        // limit, block, auth rejection…).
-        if (status != null && status >= 400 && status < 500) {
-          return _failFromBackend(
-              error,
-              _t('మీడియా అప్‌లోడ్ చెల్లుబాటు కాలేదు ($status).',
-                  'Media upload was rejected ($status).'));
-        }
-
-        // Bounded retry for transient 5xx or connection issues
-        retryCount++;
-        if (retryCount > maxRetries) {
-          _status = UgcUploadStatus.failed;
-          _errorKind = error.kind;
-          _errorMessage = error.isRetryable
-              ? 'నెట్‌వర్క్ సమస్య కారణంగా మీడియా అప్‌లోడ్ విఫలమైంది. దయచేసి మళ్ళీ ప్రయత్నించండి.'
-              : (e is AppException ? e.message : 'మీడియా అప్‌లోడ్ విఫలమైంది.');
-          notifyListeners();
-          return false;
-        }
-        await Future.delayed(Duration(seconds: retryCount));
+        return _failFromBackend(error, _unconfirmedMessage);
       }
     }
+    if (!sameSession()) return _recoveryRequired();
+    _mediaAttemptPending = false;
 
     // 6. Success handling
     _status = UgcUploadStatus.completed;
@@ -872,13 +932,24 @@ class UgcController extends ChangeNotifier {
     return true;
   }
 
+  bool _recoveryRequired() {
+    _status = UgcUploadStatus.failed;
+    _errorMessage = _unconfirmedMessage;
+    notifyListeners();
+    return false;
+  }
+
+  static bool _outcomeUncertain(Object error) {
+    final code = UgcApiError.from(error).statusCode;
+    return code == null || code == 408 || code >= 500;
+  }
+
   /// Applies the documented frontend action for a failed submit/upload and
   /// returns false so callers can `return _failFromBackend(...)`.
   Future<bool> _failFromBackend(Object e, String fallbackMessage) async {
     final error = UgcApiError.from(e);
     _errorKind = error.kind;
-    debugPrint('[UgcSubmit] failed ${error.statusCode} ${error.kind}: '
-        '${LogSafe.scrub(error.message)}');
+    debugPrint('[UgcSubmit] failed ${error.statusCode} ${error.kind}');
     switch (error.kind) {
       case UgcErrorKind.mobileNotVerified:
         // Backend is the source of truth: drop the stale cache and verify.
@@ -985,6 +1056,7 @@ class UgcController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _cancelToken?.cancel();
     super.dispose();
   }

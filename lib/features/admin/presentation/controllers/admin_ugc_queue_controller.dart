@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../../data/models/admin_bulk_action_model.dart';
 import '../../data/models/admin_paginated_response.dart';
 import '../../data/models/admin_ugc_status.dart';

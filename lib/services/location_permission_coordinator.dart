@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:geolocator/geolocator.dart';
 
 import '../screens/location_selection_screen.dart';
@@ -89,7 +89,7 @@ class LocationPermissionCoordinator {
       final confirmed =
           await LocationService.showCanonicalConfirmation(context, match);
       if (!context.mounted) return false;
-      if (!confirmed) return chooseLocationManually(context);
+      if (!confirmed) return await chooseLocationManually(context);
 
       await ApiService.instance.applyCanonicalLocation(match);
       return true;

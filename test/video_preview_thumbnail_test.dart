@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vaaradhi/models/news_article.dart';
 import 'package:vaaradhi/widgets/news_article_video_player.dart';

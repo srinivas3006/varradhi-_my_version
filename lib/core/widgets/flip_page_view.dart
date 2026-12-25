@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// A vertical story reader with a "cover" transition: the next card slides
 /// up over the current one, which drifts upward slowly and dims beneath it.

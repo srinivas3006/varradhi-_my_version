@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vaaradhi/core/ads/ad_event_queue.dart';
 import 'package:vaaradhi/core/media/video_playback_controller.dart';

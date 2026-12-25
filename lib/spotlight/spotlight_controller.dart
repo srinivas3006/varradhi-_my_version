@@ -9,6 +9,8 @@ import '../models/ad_banner.dart';
 import '../models/news_article.dart';
 import '../models/poll.dart';
 import '../services/poll_exposure.dart';
+import '../services/ad_delivery_service.dart';
+import '../services/ad_manager.dart';
 import '../services/poll_context.dart';
 import '../services/analytics_queue.dart';
 import '../services/api_service.dart';
@@ -43,6 +45,9 @@ class SpotlightController extends ChangeNotifier {
   bool _articleHasMore = true;
   final Set<String> _dismissedSlots = {};
   final List<AdBanner> _adsPool = [];
+  int? _adCatalogGeneration;
+  DateTime? _adCatalogRetryAt;
+  (int, Future<void>)? _manualRefresh;
   AdInsertionProgress _adInsertionProgress = AdInsertionProgress();
   Timer? _overlayTimer;
   int _requestGeneration = 0;
@@ -68,7 +73,7 @@ class SpotlightController extends ChangeNotifier {
         AppState.instance.subdistrict,
         AppState.instance.village,
         AppState.instance.isLoggedIn,
-        AppState.instance.userId,
+        AppState.instance.sessionId ?? AppState.instance.userId,
       ].join('|');
 
   void _onPreferencesChanged() {
@@ -293,10 +298,12 @@ class SpotlightController extends ChangeNotifier {
                   ApiResponse<List<NewsArticle>>.error(message: e.toString()))
           : Future.value(
               ApiResponse<List<NewsArticle>>.success(<NewsArticle>[]));
-      final results = await Future.wait<dynamic>([
-        primary,
-        community,
-        AdRepository.instance.getAds(
+      if (_adCatalogGeneration != gen &&
+          _adCatalogRetryAt?.isAfter(DateTime.now()) != true) {
+        _adCatalogGeneration = gen;
+        final targeting = AdRepository.targetingKey;
+        unawaited(() async {
+          final ads = await AdRepository.instance.getAds(
             placementZone: 'feed',
             scope: scope,
             state: selectedState,
@@ -305,7 +312,26 @@ class SpotlightController extends ChangeNotifier {
             subdistrict: subdistrict,
             village: village,
             lang: lang,
-            forceRefresh: true),
+            forceRefresh: refresh,
+          );
+          if (_disposed ||
+              gen != _requestGeneration ||
+              targeting != AdRepository.targetingKey) {
+            return;
+          }
+          if (ads.hasErrors) {
+            _adCatalogGeneration = null;
+            _adCatalogRetryAt = DateTime.now().add(const Duration(seconds: 5));
+            return;
+          }
+          _adsPool
+            ..clear()
+            ..addAll(ads.data ?? []);
+        }());
+      }
+      final results = await Future.wait<dynamic>([
+        primary,
+        community,
         _postersPool.isEmpty
             ? ApiService.instance.getPosters(pageSize: 10, lang: lang)
             : Future.value(List<dynamic>.from(_postersPool)),
@@ -320,8 +346,17 @@ class SpotlightController extends ChangeNotifier {
       }
       final feedState = results[0] as FeedState<NewsArticle>;
       final ugc = results[1] as ApiResponse<List<NewsArticle>>;
-      final ads = results[2] as ApiResponse<List<AdBanner>>;
+      await PollExposure.instance.ready();
+      if (_disposed ||
+          gen != _requestGeneration ||
+          seq != _paginationSequence) {
+        return;
+      }
       final failure = feedState.errorMessage ?? feedState.refreshErrorMessage;
+      if (refresh && failure != null && _state.feed.isNotEmpty) {
+        _state = _state.copyWith(isLoading: false, errorMessage: failure);
+        return;
+      }
       if (refresh) _dismissedSlots.clear();
       if (!ugc.hasErrors) {
         // A refreshed page one replaces the list; a failed one leaves it.
@@ -331,16 +366,13 @@ class SpotlightController extends ChangeNotifier {
         _ugcCursor = ugc.nextCursor;
         _ugcHasMore = ugc.nextCursor != null;
       }
-      _adsPool
-        ..clear()
-        ..addAll(ads.data ?? []);
       _postersPool
         ..clear()
-        ..addAll(results[3] as List);
+        ..addAll(results[2] as List);
       if (pollReader == currentPollReader && pollRequest == _pollRequest) {
         _pollsPool
           ..clear()
-          ..addAll(results[4] as List<Poll>);
+          ..addAll(results[3] as List<Poll>);
       }
       if (failure != null &&
           feedState.items.isEmpty &&
@@ -378,7 +410,6 @@ class SpotlightController extends ChangeNotifier {
       // Each poll appears once in the feed, and only while the reader has
       // not voted on it or seen it [PollExposure.maxViews] times. Cycling the
       // same poll every 8 stories showed one poll over and over.
-      await PollExposure.instance.ready();
       final polls = PollExposure.instance.eligible(_pollsPool);
       final content = <SpotlightItem>[];
       var posterIndex = 0;
@@ -445,7 +476,9 @@ class SpotlightController extends ChangeNotifier {
       // visible; fetch on (a few pages at most) so the feed never stalls.
       final grew = stories.length > _visibleStoryCount;
       _visibleStoryCount = stories.length;
-      if ((refresh ? stories.length < 3 : !grew) &&
+      if (failure == null &&
+          !ugc.hasErrors &&
+          (refresh ? stories.length < 3 : !grew) &&
           hasMore &&
           _emptyPageStreak < 3) {
         _emptyPageStreak++;
@@ -473,7 +506,7 @@ class SpotlightController extends ChangeNotifier {
       if (!completer.isCompleted) {
         completer.complete();
       }
-      if (!_disposed) notifyListeners();
+      if (!_disposed && gen == _requestGeneration) notifyListeners();
       if (_autoLoadMore && !_disposed && gen == _requestGeneration) {
         _autoLoadMore = false;
         unawaited(loadFeed());
@@ -494,14 +527,17 @@ class SpotlightController extends ChangeNotifier {
     final kept = shown.where((i) => i.type != SpotlightType.shimmer).toList();
     final keys = {for (final i in kept) key(i)};
     final stories = {for (final i in kept) story(i)}..remove(null);
-    return [
-      ...kept,
-      for (final i in rebuilt)
-        if (i.type != SpotlightType.shimmer &&
-            !keys.contains(key(i)) &&
-            !stories.contains(story(i)))
-          i,
-    ];
+    for (final item in rebuilt) {
+      if (item.type == SpotlightType.shimmer) continue;
+      final articleKey = story(item);
+      if (keys.contains(key(item)) ||
+          (articleKey != null && !stories.add(articleKey))) {
+        continue;
+      }
+      keys.add(key(item));
+      kept.add(item);
+    }
+    return kept;
   }
 
   int _visibleStoryCount = 0;
@@ -545,6 +581,107 @@ class SpotlightController extends ChangeNotifier {
 
   /// Placement is computed from parent content, never from elapsed swipe time.
   bool evaluateAndInjectAdAfter(int currentIndex) => false;
+
+  final _managedAnchors = <(String, String)>{};
+  final _usedManagedExposures = <String>{};
+  bool _managedDecisionPending = false;
+  int _nextManagedIndex = 0;
+
+  /// Counts only unique parent stories, including citizen reports.
+  /// Promotional positions and media inside articles do not advance it.
+  @visibleForTesting
+  static int? managedContentIndex(List<SpotlightItem> feed, int page) {
+    if (page < 0 || page >= feed.length || feed[page].article == null) {
+      return null;
+    }
+    final stories = <(String, String)>{};
+    for (var i = 0; i <= page; i++) {
+      final article = feed[i].article;
+      if (article == null) continue;
+      if (!stories.add((article.contentKind, article.id)) && i == page) {
+        return null;
+      }
+    }
+    return stories.length - 1;
+  }
+
+  Future<void> requestManagedAdAfter(
+    int page, {
+    required bool Function() stillReading,
+  }) async {
+    if (!AdRepository.spotlightFourFaceEnabled ||
+        _disposed ||
+        _managedDecisionPending ||
+        !stillReading()) {
+      return;
+    }
+    final feed = _state.feed;
+    final index = managedContentIndex(feed, page);
+    bool hasRoom(List<SpotlightItem> cards) =>
+        page + 1 < cards.length &&
+        cards[page + 1].article != null &&
+        (page == 0 || cards[page - 1].type != SpotlightType.ad);
+    final delivery = AdDeliveryService.instance;
+    if (index == null ||
+        index < _nextManagedIndex ||
+        !hasRoom(feed) ||
+        _adInsertionProgress.contentSinceLastAd <
+            AdDeliveryService.minCooldownArticles ||
+        !delivery.canShowSpotlightAd(
+            targetIndex: index, isSwipingBack: false)) {
+      return;
+    }
+    final anchor = feed[page];
+    final reader = AdRepository.targetingKey;
+    final key = (reader, anchor.id);
+    if (!_managedAnchors.add(key)) return;
+    final generation = _requestGeneration;
+    _managedDecisionPending = true;
+    try {
+      final decision = await AdRepository.instance.decideOpportunity(
+        owner: this,
+        opportunity: key,
+        placementZone: 'feed',
+        host: AdDecisionHost.spotlight,
+        contentIndex: index,
+        language: AppState.instance.contentLanguage,
+        category: _state.selectedCategory,
+      );
+      final ad = decision.ad;
+      final exposure = ad?.exposure;
+      final current = _state.feed;
+      if (_disposed ||
+          !stillReading() ||
+          generation != _requestGeneration ||
+          reader != AdRepository.targetingKey ||
+          !hasRoom(current) ||
+          current[page].id != anchor.id ||
+          ad == null ||
+          exposure == null ||
+          !AdManager.instance.canDisplay(ad) ||
+          !_usedManagedExposures.add(exposure.id)) {
+        return;
+      }
+
+      final cards = List<SpotlightItem>.of(current)
+        ..insert(
+            page + 1,
+            SpotlightItem(
+                id: 'managed_${exposure.id}',
+                type: SpotlightType.ad,
+                adBanner: ad));
+      _nextManagedIndex = index + ad.displayFrequency;
+      delivery.markAdShown(adId: ad.id, position: index);
+      _state = _state.copyWith(feed: cards);
+      notifyListeners();
+    } finally {
+      _managedDecisionPending = false;
+    }
+  }
+
+  void removeAdById(String id) {
+    removeAdAt(_state.feed.indexWhere((item) => item.id == id));
+  }
 
   /// Removes a completed or dismissed ad to ensure NO REPEAT on back-swipe.
   void removeAdAt(int index) {
@@ -598,6 +735,9 @@ class SpotlightController extends ChangeNotifier {
 
   void _resetAdInsertionProgress() {
     _adInsertionProgress = AdInsertionProgress();
+    _nextManagedIndex = 0;
+    _adsPool.clear();
+    _adCatalogRetryAt = null;
   }
 
   /// Switches category filter, cancels stale requests, resets cursor, and reloads.
@@ -670,6 +810,8 @@ class SpotlightController extends ChangeNotifier {
   }
 
   Future<void> refreshFeed() async {
+    final active = _manualRefresh;
+    if (active != null && active.$1 == _requestGeneration) return active.$2;
     // A refresh shows each story as it is now — new images included — not
     // the full-article copies fetched earlier.
     NewsArticleRepository.instance.clearCache();
@@ -677,7 +819,14 @@ class SpotlightController extends ChangeNotifier {
       'surface': 'spotlight',
       'scope': _state.isLocalNews ? 'local' : 'main',
     }));
-    await loadFeed(refresh: true);
+    final refresh = loadFeed(refresh: true);
+    final request = (_requestGeneration, refresh);
+    _manualRefresh = request;
+    try {
+      await refresh;
+    } finally {
+      if (_manualRefresh == request) _manualRefresh = null;
+    }
   }
 
   /// Debounced prefetch ensuring network requests are never fired in bursts on rapid flings.

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../../data/models/admin_reporter_profile_model.dart';
 import '../../data/models/admin_ugc_submission_model.dart';
 import '../../data/repositories/admin_ugc_repository.dart';

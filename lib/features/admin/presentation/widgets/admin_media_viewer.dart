@@ -1,5 +1,5 @@
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../../data/models/admin_ugc_submission_model.dart';
 import '../theme/admin_colors.dart';
 import 'admin_video_preview.dart';

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:timeago/timeago.dart' as timeago;
 import '../../data/models/admin_moderation_log_model.dart';
 import '../theme/admin_colors.dart';

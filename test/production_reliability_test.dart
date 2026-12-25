@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vaaradhi/core/ads/ad_event_queue.dart';
 import 'package:vaaradhi/core/media/media_source.dart';
@@ -51,7 +53,105 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUp(() {
+    PackageInfo.setMockInitialValues(
+      appName: 'Vaaradhi',
+      packageName: 'com.varadhi',
+      version: '9.8.7',
+      buildNumber: '65',
+      buildSignature: '',
+    );
+    ApiService.instance.invalidateNotificationRegistration();
     SharedPreferences.setMockInitialValues({});
+  });
+
+  test(
+      'duplicate push opens share one fetch and mark only the matched row, even on 404',
+      () async {
+    final app = AppState.instance
+      ..notifications = []
+      ..userId = 'inbox-user'
+      ..sessionId = 'inbox-session'
+      ..isLoggedIn = true
+      ..authToken = 'access';
+    final readStarted = Completer<void>();
+    final calls = <RequestOptions>[];
+    ApiClient.instance.dio.httpClientAdapter =
+        ReleaseMockAdapter((options) async {
+      calls.add(options);
+      if (options.method == 'GET') {
+        return ReleaseMockAdapter.jsonResponse({
+          'data': [
+            {'notification_id': 'missing-row'},
+            {'id': 'row', 'notification_id': 'parent', 'is_read': false}
+          ]
+        }, 200);
+      }
+      if (!readStarted.isCompleted) readStarted.complete();
+      return ReleaseMockAdapter.jsonResponse({}, 404);
+    });
+    app.markNotificationReadByNotificationId('parent');
+    app.markNotificationReadByNotificationId('parent');
+    app.markNotificationReadByNotificationId('missing-row');
+    await app.fetchNotifications();
+    await readStarted.future.timeout(const Duration(seconds: 5));
+    expect(calls.map((r) => r.path), [
+      '/api/v1/notifications/inbox/',
+      '/api/v1/notifications/inbox/row/read/'
+    ]);
+    expect(calls.last.data, isEmpty);
+    expect(app.notifications.single.isRead, true);
+    app
+      ..notifications = []
+      ..userId = null
+      ..sessionId = null
+      ..isLoggedIn = false
+      ..authToken = null;
+  });
+
+  test('submission accepts 201 and gives the backend 60 seconds', () async {
+    final calls = <RequestOptions>[];
+    ApiClient.instance.dio.httpClientAdapter =
+        ReleaseMockAdapter((request) async {
+      calls.add(request);
+      return ReleaseMockAdapter.jsonResponse({
+        'data': {'submission_id': 'new-story'}
+      }, 201);
+    });
+    final result =
+        await ApiService.instance.submitUgc({'title': 'Test report'});
+    expect(result['submission_id'], 'new-story');
+    expect(calls.single.receiveTimeout, const Duration(seconds: 60));
+    expect(calls.single.connectTimeout, const Duration(seconds: 15));
+  });
+
+  test('conflicting FCM token changes once on the original installation',
+      () async {
+    final app = AppState.instance
+      ..isLoggedIn = false
+      ..pushNotificationsEnabled = true
+      ..deviceId = 'same-device'
+      ..installationSecret = 'stored';
+    ApiService.fcmTokenRefresher = () async => 'replacement';
+    addTearDown(() => ApiService.fcmTokenRefresher = null);
+    final calls = <Map>[];
+    ApiClient.instance.dio.httpClientAdapter =
+        ReleaseMockAdapter((options) async {
+      calls.add(options.data as Map);
+      if (calls.length == 1) {
+        return ReleaseMockAdapter.jsonResponse({
+          'errors': {
+            'details': {'error_code': 'DEVICE_TOKEN_CONFLICT'}
+          }
+        }, 403);
+      }
+      return ReleaseMockAdapter.jsonResponse({'data': {}}, 201);
+    });
+    expect(await ApiService.instance.updateFcmToken('old'), true);
+    expect(calls.map((r) => r['fcm_token']), ['old', 'replacement']);
+    expect(calls.map((r) => r['device_id']).toSet(), {'same-device'});
+    app
+      ..fcmToken = null
+      ..installationSecret = null;
   });
 
   group('Step 9 Reliability: Storage & Startup Resilience (P0-02)', () {
@@ -94,9 +194,10 @@ void main() {
         () async {
       final state = AppState.instance;
       state.deviceId = 'device-123';
-      state.fcmToken = 'fcm-123';
+      state.fcmToken = null;
       state.installationSecret = null;
-      state.language = 'English';
+      state.language = 'Telugu';
+      await state.setContentLanguage('en');
 
       Map<String, dynamic>? capturedBody;
       ApiClient.instance.dio.httpClientAdapter =
@@ -110,7 +211,8 @@ void main() {
         return ReleaseMockAdapter.jsonResponse({'data': {}}, 200);
       });
 
-      final response = await ApiService.instance.registerGuestDevice();
+      final response =
+          await ApiService.instance.registerGuestDevice(fcmToken: 'fcm-123');
 
       expect(response, isNotNull);
       expect(capturedBody?['preferences'], isA<Map>());
@@ -120,7 +222,8 @@ void main() {
       );
     });
 
-    test('login automatically registers guest device and sends installation_secret',
+    test(
+        'login automatically registers guest device and sends installation_secret',
         () async {
       final state = AppState.instance;
       state.deviceId = 'device-guest-1';
@@ -150,10 +253,13 @@ void main() {
         return ReleaseMockAdapter.jsonResponse({'data': {}}, 200);
       });
 
-      final result = await ApiService.instance.login('admin@example.com', 'pass123');
+      final result =
+          await ApiService.instance.login('admin@example.com', 'pass123');
 
       expect(result['access'], equals('access-token'));
       expect(loginPayloads.length, equals(1));
+      expect(loginPayloads.first['app_version'], '9.8.7');
+      expect(loginPayloads.first.containsKey('build_number'), isFalse);
       expect(loginPayloads.first['device_id'], equals('device-guest-1'));
       expect(loginPayloads.first['fcm_token'], equals('fcm-token-guest-1'));
       expect(loginPayloads.first['installation_secret'], equals('sec-guest-1'));
@@ -174,7 +280,9 @@ void main() {
         if (options.path == '/api/v1/notifications/guest-device/') {
           final body = options.data as Map;
           return ReleaseMockAdapter.jsonResponse({
-            'data': {'installation_secret': 'new-valid-secret-${body['device_id']}'}
+            'data': {
+              'installation_secret': 'new-valid-secret-${body['device_id']}'
+            }
           }, 200);
         }
         if (options.path == '/api/v1/auth/login/') {
@@ -202,7 +310,8 @@ void main() {
         return ReleaseMockAdapter.jsonResponse({'data': {}}, 200);
       });
 
-      final result = await ApiService.instance.login('admin@example.com', 'pass123');
+      final result =
+          await ApiService.instance.login('admin@example.com', 'pass123');
 
       expect(result['access'], equals('new-access-token'));
       expect(loginAttempts, equals(2),
@@ -217,8 +326,7 @@ void main() {
 
     test(
         'credential lost and the backend refuses the known device: '
-        'a fresh installation logs in',
-        () async {
+        'the original installation is preserved', () async {
       final state = AppState.instance;
       state.deviceId = 'device-known-1';
       state.fcmToken = 'fcm-old';
@@ -267,20 +375,15 @@ void main() {
         return ReleaseMockAdapter.jsonResponse({'data': {}}, 200);
       });
 
-      final result =
-          await ApiService.instance.login('reader@example.com', 'pass123');
-
-      expect(result['access'], 'acc');
-      expect(logins, hasLength(1), reason: 'credential obtained before login');
-      final login = logins.single;
-      expect(login['device_id'], isNot('device-known-1'));
-      expect(login['installation_secret'], 'secret-for-${login['device_id']}');
-      expect(login['fcm_token'], 'fcm-new',
-          reason: 'the old token is not accepted under a new device id');
-      expect(registrations.last['fcm_token'], 'fcm-new');
+      await expectLater(
+          ApiService.instance.login('reader@example.com', 'pass123'),
+          throwsA(isA<DioException>()));
+      expect(logins, hasLength(1));
+      expect(registrations, hasLength(1));
+      expect(state.deviceId, 'device-known-1');
+      expect(state.fcmToken, 'fcm-old');
     });
   });
-
 
   group('Step 9 Reliability: UGC Upload & Cancellation Propagation (P0-01)',
       () {

@@ -1,6 +1,6 @@
 import 'dart:async';
 import '../services/analytics_queue.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:dio/dio.dart';
 import '../models/news_article.dart';
 import '../services/api_service.dart';
